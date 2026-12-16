@@ -47,8 +47,13 @@ jobs:
         run: npm run build
 
   e2e-smoke:
-    runs-on: ubuntu-latest
+    # The locked Playwright release supports Ubuntu 24.04.
+    runs-on: ubuntu-24.04
     needs: [backend, frontend]
+    env:
+      INSTALL_ALIGNMENT_DEPS: "false"
+      AUTO_SEED_DEV_USERS: "true"
+      E2E_BASE_URL: http://localhost:8080
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -61,12 +66,13 @@ jobs:
       - name: Start stack
         run: |
           cp .env.example .env
-          docker compose up -d --build postgres redis backend frontend
-      - name: Seed data
-        run: docker compose exec -T backend python scripts/seed.py
+          docker compose up -d --build nginx
+          # Backend startup runs migrations and seeds the test account before serving.
+          for path in /openapi.json /login; do
+            curl -fsS --retry 30 --retry-delay 2 --retry-connrefused --max-time 5 "$E2E_BASE_URL$path" -o /dev/null
+          done
       - name: Run E2E smoke
         env:
-          E2E_BASE_URL: http://localhost:3000
           E2E_ADMIN_EMAIL: admin@outcomes.ai
           E2E_ADMIN_PASSWORD: Admin@123
         run: npm run test:e2e

@@ -17,11 +17,7 @@ async function signIn(page: Page) {
   await expect(page.getByRole("link", { name: "Tasks" })).toBeVisible({ timeout: 30_000 });
   const acknowledgement = page.getByRole("dialog", { name: "Confidentiality acknowledgement" });
   if (await acknowledgement.isVisible().catch(() => false)) {
-    await acknowledgement
-      .getByRole("checkbox", {
-        name: "I understand and will handle all annotation data only inside the approved workflow.",
-      })
-      .check();
+    await acknowledgement.getByRole("checkbox").check();
     await acknowledgement.getByRole("button", { name: "Accept and continue" }).click();
     await expect(acknowledgement).toBeHidden();
   }

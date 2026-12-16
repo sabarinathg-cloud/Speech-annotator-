@@ -15,7 +15,7 @@ WORKDIR /workspace/apps/frontend
 COPY --from=deps /workspace/apps/frontend/node_modules ./node_modules
 COPY apps/frontend ./
 COPY packages/shared-types /workspace/packages/shared-types
-RUN npm run build
+RUN mkdir -p public && npm run build
 
 FROM node:22-alpine AS runner
 WORKDIR /app
