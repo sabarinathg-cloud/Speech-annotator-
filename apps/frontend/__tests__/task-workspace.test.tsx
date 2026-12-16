@@ -4,10 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import TaskWorkspacePage from "@/app/(dashboard)/tasks/[taskId]/page";
 import { ANNOTATOR_GUIDED_TOUR_STORAGE_KEY } from "@/components/annotator-guided-tour";
+import { readTaskSubmission } from "@/lib/task-submission-receipt";
 
 const draftKey = "outcomes-ai:speech-annotator:draft:annotator-1:task-1";
-const invalidTranscriptMessage =
-  "Invalid characters in transcript: only letters, numbers, spaces, line breaks and . , ? ! - @ are allowed.";
 
 function createDeferred<T>(promiseValue: T) {
   let resolve!: (value: T) => void;
@@ -24,16 +23,21 @@ const {
   authState,
   searchParamsState,
   fetchTask,
-  fetchAudioURL,
-  fetchPIILabels,
-  fetchTaskActivity,
-  detectTaskPII,
-  generateTaskAlignment,
-  maskTaskPIIAudio,
-  patchTaskCombined,
-  startTask,
-} = vi.hoisted(
+  fetchTaskProgress,
+  patchQuestionnaireAnswers,
+	  fetchAudioURL,
+	  fetchTaskAudioGroup,
+	  fetchPIILabels,
+	  fetchTaskActivity,
+	  detectTaskPII,
+	  generateTaskAlignment,
+	  maskTaskPIIAudio,
+	  patchTaskCombined,
+	  saveTaskAudioGroupFullTranscript,
+	  startTask,
+	} = vi.hoisted(
   () => ({
+    patchQuestionnaireAnswers: vi.fn(),
     push: vi.fn(),
     authState: {
       user: {
@@ -46,17 +50,20 @@ const {
     searchParamsState: {
       current: "",
     },
-    fetchTask: vi.fn(),
-    fetchAudioURL: vi.fn(),
-    fetchPIILabels: vi.fn(),
-    fetchTaskActivity: vi.fn(),
-    detectTaskPII: vi.fn(),
-    generateTaskAlignment: vi.fn(),
-    maskTaskPIIAudio: vi.fn(),
-    patchTaskCombined: vi.fn(),
-    startTask: vi.fn()
-  })
-);
+	    fetchTask: vi.fn(),
+    fetchTaskProgress: vi.fn(),
+	    fetchAudioURL: vi.fn(),
+	    fetchTaskAudioGroup: vi.fn(),
+	    fetchPIILabels: vi.fn(),
+	    fetchTaskActivity: vi.fn(),
+	    detectTaskPII: vi.fn(),
+	    generateTaskAlignment: vi.fn(),
+	    maskTaskPIIAudio: vi.fn(),
+	    patchTaskCombined: vi.fn(),
+	    saveTaskAudioGroupFullTranscript: vi.fn(),
+	    startTask: vi.fn()
+	  })
+	);
 
 const mockTask = {
   id: "task-1",
@@ -105,6 +112,59 @@ const mockTask = {
   next_task_id: null
 };
 
+const mockAudioGroup = {
+  group_key: "/tmp/recording-one/channel1",
+  group_label: "channel1",
+  current_position: 1,
+  current_chunk_index: 1,
+  chunk_count: 2,
+  completed_transcript_count: 0,
+  missing_transcript_count: 2,
+  assembled_transcript: "",
+  full_transcript_text: "hello world\nsecond chunk",
+  full_transcript_source: "segment_asr_seed",
+  full_transcript_review_version: null,
+  full_transcript_review_updated_at: null,
+  full_transcript_seed_missing_count: 0,
+  full_transcript_seed_source_counts: { whisper: 2 },
+  full_audio_url: "/api/v1/media/audio/group-token",
+  expires_in_seconds: 300,
+  full_audio_available: true,
+  message: null,
+  chunks: [
+    {
+      task_id: "task-1",
+      external_id: "OUT-001",
+      file_location: "chunk_0001.wav",
+      filename: "chunk_0001.wav",
+      chunk_index: 1,
+      position: 1,
+      status: "Not Started",
+      final_transcript: "",
+      has_transcript: false,
+      duration_seconds: 1,
+      seed_transcript: "hello world",
+      seed_source_key: "whisper",
+      seed_source_label: "Whisper",
+    },
+    {
+      task_id: "task-2",
+      external_id: "OUT-002",
+      file_location: "chunk_0002.wav",
+      filename: "chunk_0002.wav",
+      chunk_index: 2,
+      position: 2,
+      status: "Not Started",
+      final_transcript: "",
+      has_transcript: false,
+      duration_seconds: 1,
+      seed_transcript: "second chunk",
+      seed_source_key: "whisper",
+      seed_source_label: "Whisper",
+    },
+  ],
+};
+
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ push, replace: push }),
   useParams: () => ({ taskId: "task-1" }),
@@ -119,6 +179,9 @@ vi.mock("@/components/auth-provider", () => ({
 }));
 
 vi.mock("@/lib/api", () => ({
+  fetchTaskProgress: (...args: unknown[]) => fetchTaskProgress(...args),
+  fetchComparisonAudioURL: vi.fn().mockResolvedValue({ url: "/api/v1/media/audio/comparison-token", expires_in_seconds: 300 }),
+  patchQuestionnaireAnswers: (...args: unknown[]) => patchQuestionnaireAnswers(...args),
   APIError: class APIError extends Error {
     status: number;
     payload: unknown;
@@ -128,16 +191,18 @@ vi.mock("@/lib/api", () => ({
       this.payload = payload;
     }
   },
-  fetchTask: (...args: unknown[]) => fetchTask(...args),
-  fetchAudioURL: (...args: unknown[]) => fetchAudioURL(...args),
-  fetchPIILabels: (...args: unknown[]) => fetchPIILabels(...args),
-  fetchTaskActivity: (...args: unknown[]) => fetchTaskActivity(...args),
-  detectTaskPII: (...args: unknown[]) => detectTaskPII(...args),
-  generateTaskAlignment: (...args: unknown[]) => generateTaskAlignment(...args),
-  maskTaskPIIAudio: (...args: unknown[]) => maskTaskPIIAudio(...args),
-  patchTaskCombined: (...args: unknown[]) => patchTaskCombined(...args),
-  startTask: (...args: unknown[]) => startTask(...args)
-}));
+	  fetchTask: (...args: unknown[]) => fetchTask(...args),
+	  fetchAudioURL: (...args: unknown[]) => fetchAudioURL(...args),
+	  fetchTaskAudioGroup: (...args: unknown[]) => fetchTaskAudioGroup(...args),
+	  fetchPIILabels: (...args: unknown[]) => fetchPIILabels(...args),
+	  fetchTaskActivity: (...args: unknown[]) => fetchTaskActivity(...args),
+	  detectTaskPII: (...args: unknown[]) => detectTaskPII(...args),
+	  generateTaskAlignment: (...args: unknown[]) => generateTaskAlignment(...args),
+	  maskTaskPIIAudio: (...args: unknown[]) => maskTaskPIIAudio(...args),
+	  patchTaskCombined: (...args: unknown[]) => patchTaskCombined(...args),
+	  saveTaskAudioGroupFullTranscript: (...args: unknown[]) => saveTaskAudioGroupFullTranscript(...args),
+	  startTask: (...args: unknown[]) => startTask(...args)
+	}));
 
 describe("TaskWorkspacePage", () => {
   beforeEach(() => {
@@ -151,9 +216,11 @@ describe("TaskWorkspacePage", () => {
     localStorage.removeItem(draftKey);
     localStorage.setItem(ANNOTATOR_GUIDED_TOUR_STORAGE_KEY, "complete");
     vi.useRealTimers();
-    fetchTask.mockResolvedValue(mockTask);
-    fetchAudioURL.mockResolvedValue({ url: "/api/v1/media/audio/token", expires_in_seconds: 300 });
-    fetchPIILabels.mockResolvedValue({ items: [] });
+	    fetchTask.mockReset().mockResolvedValue(mockTask);
+    fetchTaskProgress.mockResolvedValue({ date: "2026-12-06", timezone: "Asia/Kolkata", batches: [] });
+	    fetchAudioURL.mockResolvedValue({ url: "/api/v1/media/audio/token", expires_in_seconds: 300 });
+	    fetchTaskAudioGroup.mockResolvedValue(mockAudioGroup);
+	    fetchPIILabels.mockResolvedValue({ items: [] });
     fetchTaskActivity.mockResolvedValue({ items: [] });
     detectTaskPII.mockResolvedValue({ pii_annotations: [] });
     generateTaskAlignment.mockResolvedValue({
@@ -185,8 +252,15 @@ describe("TaskWorkspacePage", () => {
       alignment_intervals: [{ start_seconds: 0, end_seconds: 0.4, labels: ["PHONE"], text: "1234567890" }],
       words: [],
     });
-    patchTaskCombined.mockResolvedValue({ task: { ...mockTask, version: 2 } });
-    startTask.mockResolvedValue({
+	    patchTaskCombined.mockReset().mockResolvedValue({ task: { ...mockTask, version: 2 } });
+	    saveTaskAudioGroupFullTranscript.mockResolvedValue({
+	      ...mockAudioGroup,
+	      full_transcript_text: "edited full call",
+	      full_transcript_source: "saved_review",
+	      full_transcript_review_version: 1,
+	      full_transcript_review_updated_at: new Date().toISOString(),
+	    });
+    startTask.mockReset().mockResolvedValue({
       task: {
         ...mockTask,
         status: "In Progress",
@@ -202,6 +276,7 @@ describe("TaskWorkspacePage", () => {
     cleanup();
     localStorage.removeItem(draftKey);
     localStorage.removeItem(ANNOTATOR_GUIDED_TOUR_STORAGE_KEY);
+    sessionStorage.removeItem("outcomes-task-submission-receipt");
     vi.useRealTimers();
     vi.clearAllMocks();
   });
@@ -216,6 +291,104 @@ describe("TaskWorkspacePage", () => {
     expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
 
     await waitFor(() => expect(patchTaskCombined).toHaveBeenCalled(), { timeout: 3500 });
+  });
+
+  it("honors one Save Transcript click when blur has already started autosave", async () => {
+    const transcript = "Corrected transcript";
+    const response = createDeferred({
+      task: { ...mockTask, status: "In Progress", version: 3, final_transcript: transcript },
+    });
+    patchTaskCombined.mockReturnValueOnce(response.promise);
+    render(<TaskWorkspacePage />);
+    await screen.findByText("Task OUT-001");
+
+    const editor = screen.getByLabelText("Final Transcript");
+    fireEvent.change(editor, { target: { value: transcript } });
+    fireEvent.blur(editor);
+    await waitFor(() => expect(patchTaskCombined).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole("button", { name: "Save Transcript" }));
+    expect(screen.getByRole("button", { name: "Saving Transcript…" })).toBeDisabled();
+
+    await act(async () => response.resolve(response.promiseValue));
+    expect(await screen.findByRole("button", { name: "Transcript Saved" })).toBeVisible();
+    expect(patchTaskCombined).toHaveBeenCalledTimes(1);
+  });
+
+  it("loads progress for the editor's batch and confirms only a saved submission", async () => {
+    const activeTask = { ...mockTask, upload_job_id: "batch-one", status: "In Progress", next_task_id: "task-2" };
+    fetchTask.mockResolvedValueOnce(activeTask);
+    fetchTaskProgress.mockResolvedValueOnce({
+      date: "2026-12-06", timezone: "Asia/Kolkata",
+      batches: [{
+        id: "batch-one", name: "Fixture batch", total: null, submitted: null,
+        personal: { goal: 5, goal_submitted_today: 2, pending: 8, submitted_today: 2, pending_without_deadline: 0, next_due_date: "2026-12-10", deadline_pace: 2, days_to_next_due: 5, reviewed_tasks: 0, first_pass_approved: 0 },
+      }],
+    });
+    const submitted = createDeferred({ task: { ...activeTask, status: "Completed", version: 2 } });
+    patchTaskCombined.mockReturnValueOnce(submitted.promise);
+    render(<TaskWorkspacePage />);
+    expect(await screen.findByRole("region", { name: "Your submission progress" })).toBeVisible();
+    expect(await screen.findByText("2 of 5 toward today’s goal")).toBeVisible();
+    expect(fetchTaskProgress).toHaveBeenCalledWith("test-token", null, expect.any(AbortSignal), "batch-one");
+    expect(screen.queryByRole("progressbar", { name: "Team progress" })).not.toBeInTheDocument();
+    for (const section of ["Transcript", "PII", "Audio Masking", "Metadata"]) {
+      fireEvent.click(screen.getByRole("button", { name: `Save ${section}` }));
+    }
+    fireEvent.click(await screen.findByRole("button", { name: "Save and Next" }));
+    await waitFor(() => expect(patchTaskCombined).toHaveBeenCalledTimes(1));
+    expect(readTaskSubmission("annotator-1")).toBeNull();
+    expect(push).not.toHaveBeenCalled();
+    await act(async () => submitted.resolve(submitted.promiseValue));
+    expect(readTaskSubmission("annotator-1")?.batchId).toBe("batch-one");
+    expect(readTaskSubmission("another-annotator")).toBeNull();
+    expect(push).toHaveBeenCalledWith("/tasks/task-2");
+  });
+
+  it("keeps newer transcript edits when an older save finishes", async () => {
+    const firstSave = createDeferred({
+      task: { ...mockTask, status: "In Progress", version: 3, final_transcript: "First edit" },
+    });
+    patchTaskCombined.mockReturnValueOnce(firstSave.promise).mockResolvedValueOnce({
+      task: { ...mockTask, status: "In Progress", version: 4, final_transcript: "Newer edit" },
+    });
+    render(<TaskWorkspacePage />);
+    await screen.findByText("Task OUT-001");
+
+    const editor = screen.getByLabelText("Final Transcript");
+    fireEvent.change(editor, { target: { value: "First edit" } });
+    fireEvent.blur(editor);
+    expect(patchTaskCombined).toHaveBeenCalledTimes(1);
+    fireEvent.change(editor, { target: { value: "Newer edit" } });
+
+    await act(async () => firstSave.resolve(firstSave.promiseValue));
+    expect(editor).toHaveValue("Newer edit");
+    await waitFor(() => expect(patchTaskCombined).toHaveBeenLastCalledWith("test-token", "task-1", {
+      version: 3, final_transcript: "Newer edit",
+    }), { timeout: 3500 });
+    expect(editor).toHaveValue("Newer edit");
+  });
+
+  it("opens a segment immediately and loads the full recording only on request", async () => {
+    fetchTask.mockResolvedValueOnce({ ...mockTask, can_review_recording: true, status: "In Progress" });
+    const recording = createDeferred(mockAudioGroup);
+    fetchTaskAudioGroup.mockRejectedValueOnce(new Error("temporarily unavailable"));
+    fetchTaskAudioGroup.mockReturnValueOnce(recording.promise);
+    render(<TaskWorkspacePage />);
+
+    await screen.findByText("Task OUT-001");
+    expect(screen.getByLabelText("Final Transcript")).toBeEnabled();
+    expect(fetchTaskAudioGroup).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Review full audio" }));
+    expect(await screen.findByText("Could not load the full recording. Try again.")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Review full audio" }));
+    expect(screen.getByRole("button", { name: "Loading full recording…" })).toBeDisabled();
+    expect(screen.getByLabelText("Final Transcript")).toBeEnabled();
+    expect(fetchTaskAudioGroup).toHaveBeenCalledTimes(2);
+
+    await act(async () => recording.resolve(recording.promiseValue));
+    expect(await screen.findByRole("button", { name: "Hide full audio" })).toBeVisible();
+    expect(screen.getByText(/chunk 1\/2/)).toBeVisible();
   });
 
   it("automatically starts not-started tasks when the annotator opens the workspace", async () => {
@@ -239,18 +412,24 @@ describe("TaskWorkspacePage", () => {
     expect(screen.queryByRole("button", { name: "Details", exact: true })).not.toBeInTheDocument();
   });
 
-  it("blocks invalid transcript characters before saving", async () => {
+  it("allows natural transcript punctuation before saving", async () => {
     render(<TaskWorkspacePage />);
     await screen.findByText("Task OUT-001");
+    const transcript = "Hello (test), don't remove #1 / $5 & quoted “speech” 🙂";
 
     fireEvent.change(screen.getByLabelText("Final Transcript"), {
-      target: { value: "Hello (test)" },
+      target: { value: transcript },
     });
     fireEvent.click(screen.getByRole("button", { name: "Save Transcript" }));
 
-    expect(await screen.findAllByText(invalidTranscriptMessage)).toHaveLength(2);
-    expect(screen.getByLabelText("Autosave section status")).toHaveTextContent("Invalid characters in transcript");
-    expect(patchTaskCombined).not.toHaveBeenCalled();
+    await waitFor(() =>
+      expect(patchTaskCombined).toHaveBeenCalledWith(
+        "test-token",
+        "task-1",
+        expect.objectContaining({ final_transcript: transcript })
+      )
+    );
+    expect(screen.queryByText(/Invalid characters in transcript/i)).not.toBeInTheDocument();
   });
 
   it("allows unrestricted metadata values when saving metadata", async () => {
@@ -769,7 +948,11 @@ describe("TaskWorkspacePage", () => {
     );
   });
 
-  it("opens the next task from the keyboard only after required sections are verified", async () => {
+  it.each([
+    ["task-2", "/tasks/task-2"],
+    ["task-3", "/tasks/task-3"],
+    [null, "/tasks"],
+  ])("uses the saved next task %s after required sections are verified", async (nextTaskId, destination) => {
     fetchTask.mockResolvedValueOnce({ ...mockTask, next_task_id: "task-2" });
     startTask.mockResolvedValueOnce({
       task: {
@@ -789,7 +972,7 @@ describe("TaskWorkspacePage", () => {
         assignee_id: "annotator-1",
         assignee_name: "Annotator",
         assignee_email: "annotator@test.com",
-        next_task_id: "task-2",
+        next_task_id: nextTaskId,
         version: 3,
       },
     });
@@ -807,12 +990,38 @@ describe("TaskWorkspacePage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save Audio Masking" }));
     fireEvent.click(screen.getByRole("button", { name: "Save Metadata" }));
 
-    await screen.findByRole("button", { name: "Save and Next" });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Save and Next" })).toBeEnabled());
     act(() => {
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "n" }));
     });
 
-    await waitFor(() => expect(push).toHaveBeenCalledWith("/tasks/task-2"));
+    await waitFor(() => expect(push).toHaveBeenCalledWith(destination));
+  });
+
+  it.each([
+    ["task-3", "/tasks/task-3"],
+    [null, "/tasks"],
+  ])("uses the saved next task %s when completing audio comparisons", async (nextTaskId, destination) => {
+    const comparisonTask = {
+      ...mockTask,
+      status: "In Progress",
+      workflow_type: "AUDIO_COMPARISON",
+      next_task_id: "stale-task",
+      questionnaire_snapshot: {
+        title: "Audio review",
+        questions: [{ id: "quality", label: "Quality", type: "text", required: true, sort_order: 1 }],
+      },
+      questionnaire_answers: { quality: "Checked" },
+    };
+    fetchTask.mockResolvedValueOnce(comparisonTask);
+    patchQuestionnaireAnswers.mockResolvedValueOnce({
+      task: { ...comparisonTask, status: "Completed", version: 2, next_task_id: nextTaskId },
+    });
+
+    render(<TaskWorkspacePage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Complete and Next" }));
+    await waitFor(() => expect(push).toHaveBeenCalledWith(destination));
+    expect(push).not.toHaveBeenCalledWith("/tasks/stale-task");
   });
 
   it("shows keyboard shortcuts and saves the next task with Ctrl Enter", async () => {
@@ -853,7 +1062,7 @@ describe("TaskWorkspacePage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save Audio Masking" }));
     fireEvent.click(screen.getByRole("button", { name: "Save Metadata" }));
 
-    await screen.findByRole("button", { name: "Save and Next" });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Save and Next" })).toBeEnabled());
     act(() => {
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true }));
     });

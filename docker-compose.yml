@@ -36,6 +36,11 @@ services:
       ENVIRONMENT: ${ENVIRONMENT:-development}
       DEBUG: ${DEBUG:-false}
       DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://outcomes_user:outcomes_password@postgres:5432/outcomes_annotator}
+      DATABASE_POOL_SIZE: ${DATABASE_POOL_SIZE:-5}
+      DATABASE_MAX_OVERFLOW: ${DATABASE_MAX_OVERFLOW:-10}
+      DATABASE_POOL_TIMEOUT: ${DATABASE_POOL_TIMEOUT:-10}
+      METRICS_SNAPSHOT_TTL_SECONDS: ${METRICS_SNAPSHOT_TTL_SECONDS:-15}
+      WEB_CONCURRENCY: ${WEB_CONCURRENCY:-1}
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:-dev-local-access-secret}
       JWT_REFRESH_SECRET_KEY: ${JWT_REFRESH_SECRET_KEY:-dev-local-refresh-secret}
       AUDIO_SIGNING_SECRET: ${AUDIO_SIGNING_SECRET:-dev-local-audio-secret}
@@ -43,13 +48,14 @@ services:
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       JOBS_INLINE: ${JOBS_INLINE:-false}
       UPLOAD_DIR: ${UPLOAD_DIR:-/app/data/uploads}
-      HIRING_AUDIO_IMPORT_ROOTS: ${HIRING_AUDIO_IMPORT_ROOTS:-/app/data/uploads/sample-audio}
+      TASK_MANIFEST_IMPORT_ROOTS: ${TASK_MANIFEST_IMPORT_ROOTS:-/mnt/amc-data}
+      HIRING_AUDIO_IMPORT_ROOTS: ${HIRING_AUDIO_IMPORT_ROOTS:-/mnt/amc-data}
       HF_HOME: ${HF_HOME:-/app/.cache/huggingface}
       PII_MODEL_PRELOAD_ENABLED: ${PII_MODEL_PRELOAD_ENABLED:-false}
       AUTO_SEED_DEV_USERS: ${AUTO_SEED_DEV_USERS:-true}
     volumes:
       - backend_uploads:/app/data/uploads
-      - ./sample_data/audio:/app/data/uploads/sample-audio:ro
+      - ${HIRING_AUDIO_HOST_DIR:-/home/ubuntu/amc-data}:${HIRING_AUDIO_CONTAINER_DIR:-/mnt/amc-data}:ro
       - huggingface_cache:/app/.cache/huggingface
     depends_on:
       postgres:
@@ -73,11 +79,12 @@ services:
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       JOBS_INLINE: "false"
       UPLOAD_DIR: ${UPLOAD_DIR:-/app/data/uploads}
-      HIRING_AUDIO_IMPORT_ROOTS: ${HIRING_AUDIO_IMPORT_ROOTS:-/app/data/uploads/sample-audio}
+      TASK_MANIFEST_IMPORT_ROOTS: ${TASK_MANIFEST_IMPORT_ROOTS:-/mnt/amc-data}
+      HIRING_AUDIO_IMPORT_ROOTS: ${HIRING_AUDIO_IMPORT_ROOTS:-/mnt/amc-data}
       HF_HOME: ${HF_HOME:-/app/.cache/huggingface}
     volumes:
       - backend_uploads:/app/data/uploads
-      - ./sample_data/audio:/app/data/uploads/sample-audio:ro
+      - ${HIRING_AUDIO_HOST_DIR:-/home/ubuntu/amc-data}:${HIRING_AUDIO_CONTAINER_DIR:-/mnt/amc-data}:ro
       - huggingface_cache:/app/.cache/huggingface
     depends_on:
       postgres:

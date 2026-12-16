@@ -14,4 +14,4 @@ case "$(printf "%s" "${AUTO_SEED_DEV_USERS:-false}" | tr "[:upper:]" "[:lower:]"
     ;;
 esac
 
-exec uvicorn app.main:app --host "$HOST" --port "$PORT"
+exec uvicorn app.main:app --host "$HOST" --port "$PORT" --workers "${WEB_CONCURRENCY:-1}"

@@ -12,6 +12,86 @@ export type TaskStatus =
   | "Approved"
   | "Rejected";
 
+export type TaskWorkflowType = "TRANSCRIPT_CORRECTION" | "AUDIO_COMPARISON";
+
+export type QuestionnaireFieldType =
+  | "yes_no"
+  | "single_select"
+  | "multi_select"
+  | "short_text"
+  | "long_text"
+  | "number"
+  | "rating"
+  | "date";
+
+export interface QuestionnaireQuestion {
+  id: string;
+  label: string;
+  field_type: QuestionnaireFieldType;
+  help_text: string | null;
+  required: boolean;
+  options: string[];
+  sort_order: number;
+  scoring_key: string | null;
+}
+
+export type QuestionnaireAnswerValue = string | number | boolean | string[] | null;
+export type QuestionnaireAnswers = Record<string, QuestionnaireAnswerValue>;
+
+export interface OrganizationQuestionnaire {
+  id: string | null;
+  organization_id: string;
+  title: string;
+  description: string | null;
+  questions: QuestionnaireQuestion[];
+  version: number;
+  is_active: boolean;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface OrganizationQuestionnaireUpsertRequest {
+  title: string;
+  description?: string | null;
+  questions: QuestionnaireQuestion[];
+  is_active?: boolean;
+}
+
+export interface OrganizationSettings {
+  metadata_enabled: boolean;
+  pii_enabled: boolean;
+  transcript_redaction_enabled: boolean;
+  audio_masking_enabled: boolean;
+  hiring_enabled: boolean;
+  instructions: string | null;
+}
+
+export interface Organization extends OrganizationSettings {
+  id: string;
+  name: string;
+  slug: string;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UserOrganizationAccess {
+  id: string;
+  name: string;
+  slug: string;
+  is_active: boolean;
+  settings: OrganizationSettings;
+}
+
+export interface OrganizationMembership {
+  user_id: string;
+  email: string;
+  full_name: string;
+  role: Role;
+  is_active: boolean;
+  membership_active: boolean;
+}
+
 export interface User {
   id: string;
   email: string;
@@ -20,6 +100,8 @@ export interface User {
   confidentiality_acknowledged_at?: string | null;
   confidentiality_acknowledged_version?: string | null;
   confidentiality_acknowledged_for_session?: boolean;
+  organizations?: UserOrganizationAccess[];
+  default_organization_id?: string | null;
 }
 
 export type ClientSecurityAction =
@@ -36,6 +118,15 @@ export interface TokenResponse {
   refresh_token: string;
   token_type: "bearer";
   user: User;
+}
+
+export interface ChangePasswordRequest {
+  current_password: string;
+  new_password: string;
+}
+
+export interface ChangePasswordResponse {
+  message: string;
 }
 
 export interface TranscriptVariant {
@@ -83,6 +174,7 @@ export type AudioMaskMode = "silence" | "beep";
 
 export interface PIILabel {
   id: string;
+  organization_id?: string;
   key: string;
   display_name: string;
   color: string;
@@ -112,8 +204,17 @@ export interface PIILabelUpdateRequest {
 
 export interface TaskDetail {
   id: string;
+  upload_job_id?: string | null;
+  organization_id?: string;
+  organization_name?: string | null;
   external_id: string;
+  workflow_type: TaskWorkflowType;
   file_location: string;
+  can_review_recording?: boolean;
+  comparison_audio_location: string | null;
+  questionnaire_id: string | null;
+  questionnaire_snapshot: Record<string, unknown>;
+  questionnaire_answers: QuestionnaireAnswers;
   final_transcript: string | null;
   notes: string | null;
   status: TaskStatus;
@@ -152,8 +253,12 @@ export interface TaskDetail {
 
 export interface TaskListItem {
   id: string;
+  organization_id?: string;
+  organization_name?: string | null;
   external_id: string;
+  workflow_type: TaskWorkflowType;
   file_location: string;
+  comparison_audio_location: string | null;
   status: TaskStatus;
   assignee_id: string | null;
   assignee_name: string | null;
@@ -166,6 +271,7 @@ export interface TaskListItem {
   due_date: string | null;
   language: string | null;
   speaker_role: string | null;
+  duration_seconds: number | null;
   version: number;
 }
 
@@ -175,6 +281,108 @@ export interface TaskListResponse {
   page_size: number;
   total: number;
   status_counts: Record<string, number>;
+}
+
+export interface BulkTaskFilter {
+  status?: TaskStatus | null;
+  search?: string | null;
+  assignee_id?: string | null;
+  job_id?: string | null;
+  language?: string | null;
+  date_from?: string | null;
+  date_to?: string | null;
+}
+
+export interface BulkAutoBalanceRequest {
+  filters: BulkTaskFilter;
+  assignee_ids: string[];
+  max_tasks?: number;
+}
+
+export interface BulkAutoBalanceResponse {
+  matched_count: number;
+  updated_count: number;
+  skipped_count: number;
+  assignee_count: number;
+  protected_call_count: number;
+  protected_task_count: number;
+}
+
+export type BulkCallSplitStrategy = "calls_per_assignee" | "duration_balance";
+
+export interface BulkCallSplitRequest {
+  filters: BulkTaskFilter;
+  assignee_ids: string[];
+  split_strategy?: BulkCallSplitStrategy;
+  calls_per_assignee?: number;
+  call_id_column?: string;
+  max_tasks?: number;
+}
+
+export interface BulkCallSplitAssignment {
+  assignee_id: string;
+  assignee_name: string;
+  assignee_email: string;
+  call_count: number;
+  task_count: number;
+  duration_seconds: number;
+}
+
+export interface BulkCallSplitResponse {
+  matched_count: number;
+  matched_call_count: number;
+  updated_count: number;
+  skipped_count: number;
+  assignee_count: number;
+  calls_per_assignee: number;
+  call_id_column: string;
+  split_strategy: BulkCallSplitStrategy;
+  assigned_call_count: number;
+  protected_call_count: number;
+  protected_task_count: number;
+  missing_duration_task_count: number;
+  estimated_duration_task_count: number;
+  assignments: BulkCallSplitAssignment[];
+}
+
+export interface TaskAudioGroupChunk {
+  task_id: string;
+  external_id: string;
+  file_location: string;
+  filename: string;
+  chunk_index: number | null;
+  position: number;
+  status: TaskStatus;
+  final_transcript: string | null;
+  has_transcript: boolean;
+  duration_seconds: number | null;
+  seed_transcript: string | null;
+  seed_source_key: string | null;
+  seed_source_label: string | null;
+}
+
+export type TaskFullTranscriptSource = "saved_review" | "segment_asr_seed";
+
+export interface TaskAudioGroup {
+  group_key: string | null;
+  group_label: string | null;
+  current_position: number;
+  current_chunk_index: number | null;
+  chunk_count: number;
+  completed_transcript_count: number;
+  missing_transcript_count: number;
+  assembled_transcript: string;
+  full_transcript_text: string;
+  full_transcript_source: TaskFullTranscriptSource;
+  full_transcript_review_version: number | null;
+  full_transcript_review_updated_at: string | null;
+  full_transcript_seed_missing_count: number;
+  full_transcript_seed_source_counts: Record<string, number>;
+  full_audio_url: string | null;
+  expires_in_seconds: number | null;
+  full_audio_available: boolean;
+  message: string | null;
+  chunks: TaskAudioGroupChunk[];
 }
 
 export interface AdminUser {
@@ -189,13 +397,19 @@ export interface AdminUser {
   open_assigned_task_count: number;
   completed_task_count: number;
   approved_task_count: number;
+  assigned_duration_seconds: number;
+  open_assigned_duration_seconds: number;
+  completed_duration_seconds: number;
+  approved_duration_seconds: number;
   assignment_load: AssignmentLoad;
+  organizations?: UserOrganizationAccess[];
   created_at: string;
   updated_at: string;
 }
 
 export interface SecurityAuditEvent {
   id: string;
+  organization_id?: string | null;
   actor_user_id: string | null;
   actor_email: string | null;
   actor_role: string | null;
@@ -218,8 +432,10 @@ export interface SecurityAuditEventListResponse {
 }
 
 export interface ColumnMappingRequest {
+  workflow_type?: TaskWorkflowType;
   id_column: string;
   file_location_column: string;
+  comparison_audio_column?: string | null;
   transcript_columns: Array<{
     source_key: string;
     column_name: string;
@@ -249,6 +465,7 @@ export interface ValidationGateResult {
 
 export interface UploadValidationResult {
   upload_job_id: string;
+  organization_id?: string;
   status: string;
   valid_rows: number;
   invalid_rows: number;
@@ -262,6 +479,7 @@ export interface UploadValidationResult {
 
 export interface JobStatus {
   id: string;
+  organization_id?: string | null;
   job_id: string;
   job_type: string;
   status: "QUEUED" | "RUNNING" | "COMPLETED" | "FAILED" | string;
@@ -456,6 +674,31 @@ export interface UserProductivityMetric {
   active_session_started_at: string | null;
   active_session_minutes: number | null;
   idle_minutes: number | null;
+  tracked_active_minutes: number;
+  tracked_task_active_minutes: number;
+  tracked_idle_minutes: number;
+  tracked_total_minutes: number;
+  completed_tasks_in_period: number;
+  completed_tasks_today: number;
+  tracked_submissions?: number;
+  submission_active_seconds?: number;
+  average_active_minutes_per_segment: number | null;
+  efficiency_segments_per_active_hour: number | null;
+  focus_rate: number | null;
+}
+
+export interface ActivityHeartbeatRequest {
+  task_id?: string | null;
+  route?: string | null;
+  active_seconds: number;
+  idle_seconds: number;
+  event_count: number;
+  started_at: string;
+  ended_at: string;
+}
+
+export interface ActivityHeartbeatResponse {
+  recorded: boolean;
 }
 
 export interface TaskSourceErrorMetric {
@@ -498,6 +741,60 @@ export interface AdminMetricsResponse {
   masking_interval_drilldowns: MaskingIntervalMetric[];
 }
 
+export interface PeopleActivitySummary {
+  active_seconds: number;
+  task_active_seconds: number;
+  idle_seconds: number;
+  total_tracked_seconds: number;
+  completed_segments: number;
+  average_active_seconds_per_segment: number | null;
+  efficiency_segments_per_active_hour: number | null;
+  focus_rate: number | null;
+  last_activity_at: string | null;
+}
+
+export interface PeopleActivityDaily extends PeopleActivitySummary {
+  date: string;
+}
+
+export interface PeopleActivityOrganization extends PeopleActivitySummary {
+  organization_id: string;
+  organization_name: string;
+  organization_slug: string;
+}
+
+export interface PeopleActivityUser {
+  user_id: string;
+  user_name: string;
+  user_email: string;
+  role: Role;
+  is_active: boolean;
+  overall: PeopleActivitySummary;
+  daily: PeopleActivityDaily[];
+  organizations: PeopleActivityOrganization[];
+}
+
+export interface PeopleActivityResponse {
+  generated_at: string;
+  timezone: string;
+  date_from: string;
+  date_to: string;
+  overall: PeopleActivitySummary;
+  daily: PeopleActivityDaily[];
+  items: PeopleActivityUser[];
+}
+
+export interface PeopleActivityHour extends PeopleActivitySummary {
+  hour: number;
+}
+
+export interface PeopleActivityHourlyResponse {
+  date: string;
+  timezone: string;
+  hourly: PeopleActivityHour[];
+  items: { user_id: string; hourly: PeopleActivityHour[] }[];
+}
+
 export type HiringAssessmentStatus = "DRAFT" | "ACTIVE" | "CLOSED";
 export type HiringAssignmentStatus = "ASSIGNED" | "IN_PROGRESS" | "SUBMITTED" | "EVALUATED";
 export type HiringSubmissionValidationStatus = "PENDING" | "VALIDATED" | "REJECTED";
@@ -530,6 +827,8 @@ export interface HiringPIIEntry {
 
 export interface HiringAssessmentSummary {
   id: string;
+  organization_id?: string;
+  organization_name?: string | null;
   title: string;
   instructions: string;
   status: HiringAssessmentStatus;
@@ -568,8 +867,16 @@ export interface HiringAssessmentListResponse {
   items: HiringAssessmentSummary[];
 }
 
+export interface HiringAssessmentDeleteResponse {
+  deleted_assessment_id: string;
+  deleted_items: number;
+  deleted_assignments: number;
+}
+
 export interface HiringAssignmentSummary {
   id: string;
+  organization_id?: string;
+  organization_name?: string | null;
   assessment_id: string;
   assessment_title: string;
   candidate_id: string;
@@ -703,6 +1010,9 @@ export interface HiringRankingItem {
   submitted_at: string | null;
   evaluated_at: string | null;
   total_score: number | null;
+  average_word_error_rate: number | null;
+  transcript_accuracy_percent: number | null;
+  reference_item_count: number;
   progress_percent: number;
   validated_count: number;
   rejected_count: number;
@@ -714,8 +1024,105 @@ export interface HiringRankingResponse {
   items: HiringRankingItem[];
 }
 
+export interface HiringDeepgramReferenceResult {
+  assessment_id: string;
+  processed_items: number;
+  transcribed_items: number;
+  skipped_items: number;
+  errors: string[];
+}
+
 export interface HiringImportResponse {
   imported_items: number;
   skipped_items: number;
   errors: string[];
+}
+
+export interface HiringAudioBucket {
+  name: string;
+  path: string;
+  wav_count: number;
+}
+
+export interface HiringAudioBucketListResponse {
+  root_path: string;
+  buckets: HiringAudioBucket[];
+}
+
+export interface OrganizationListResponse {
+  items: Organization[];
+}
+
+export interface OrganizationDeleteResponse {
+  deleted_organization_id: string;
+  deleted_organization_name: string;
+  deleted_organization_slug: string;
+  deleted_counts: Record<string, number>;
+}
+
+export interface OrganizationMemberListResponse {
+  items: OrganizationMembership[];
+}
+
+export interface DeliveryBacklog {
+  total: number;
+  days_0_to_6: number;
+  days_7_to_29: number;
+  days_30_plus: number;
+  age_unknown: number;
+  oldest_days: number | null;
+  overdue: number;
+  due_today: number;
+  without_deadline: number;
+}
+
+export interface DeliveryDay {
+  date: string;
+  submitted: number;
+  on_time: number;
+  late: number;
+  without_deadline: number;
+}
+
+export interface DeliveryMetricsResponse {
+  date_from: string;
+  date_to: string;
+  as_of: string;
+  timezone: string;
+  batches: { id: string; name: string; imported_at: string | null }[];
+  groups: {
+    user_id: string | null;
+    user_name: string;
+    batch_id: string;
+    backlog: DeliveryBacklog;
+    daily: DeliveryDay[];
+    deadlines: { date: string; pending: number }[];
+  }[];
+}
+
+export interface PersonalTaskProgress {
+  submitted_today: number;
+  pending: number;
+  pending_without_deadline: number;
+  goal: number | null;
+  goal_submitted_today: number;
+  next_due_date: string | null;
+  days_to_next_due: number | null;
+  deadline_pace: number | null;
+  reviewed_tasks: number;
+  first_pass_approved: number;
+}
+
+export interface TaskBatchProgress {
+  id: string;
+  name: string;
+  submitted: number | null;
+  total: number | null;
+  personal: PersonalTaskProgress | null;
+}
+
+export interface TaskProgressResponse {
+  date: string;
+  timezone: string;
+  batches: TaskBatchProgress[];
 }

@@ -1,5 +1,5 @@
 import uuid
-from datetime import UTC, date, datetime
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any
 
@@ -9,6 +9,7 @@ from sqlalchemy import (
     Enum,
     ForeignKey,
     Index,
+    Integer,
     JSON,
     Numeric,
     String,
@@ -18,7 +19,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base, TimestampMixin
-from app.models.enums import TaskStatusEnum
+from app.models.enums import TaskStatusEnum, TaskWorkflowTypeEnum
 
 
 def enum_values(enum_cls):
@@ -29,19 +30,43 @@ class AnnotationTask(Base, TimestampMixin):
     __tablename__ = "annotation_tasks"
     __table_args__ = (
         UniqueConstraint("upload_job_id", "external_id", name="uq_annotation_tasks_upload_external"),
+        Index("ix_annotation_tasks_organization_id", "organization_id"),
         Index("ix_annotation_tasks_status", "status"),
+        Index("ix_annotation_tasks_workflow_type", "workflow_type"),
         Index("ix_annotation_tasks_assignee_id", "assignee_id"),
         Index("ix_annotation_tasks_last_tagger_id", "last_tagger_id"),
         Index("ix_annotation_tasks_updated_at", "updated_at"),
+        Index("ix_tasks_queue_assignee", "organization_id", "assignee_id", "updated_at", "id"),
+        Index("ix_tasks_queue_assignee_status", "organization_id", "assignee_id", "status", "updated_at", "id"),
+        Index("ix_tasks_queue_org", "organization_id", "updated_at", "id"),
+        Index("ix_tasks_queue_org_status", "organization_id", "status", "updated_at", "id"),
+        Index("ix_tasks_navigation", "organization_id", "upload_job_id", "assignee_id", "created_at", "id"),
         Index("ix_annotation_tasks_custom_metadata_gin", "custom_metadata", postgresql_using="gin"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    organization_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("organizations.id", ondelete="RESTRICT"),
+        default="00000000-0000-0000-0000-000000000001",
+        nullable=False,
+    )
     external_id: Mapped[str] = mapped_column(String(255), nullable=False)
     upload_job_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("upload_jobs.id", ondelete="CASCADE"), nullable=False, index=True
     )
+    workflow_type: Mapped[TaskWorkflowTypeEnum] = mapped_column(
+        Enum(TaskWorkflowTypeEnum, name="task_workflow_type_enum", values_callable=enum_values),
+        default=TaskWorkflowTypeEnum.TRANSCRIPT_CORRECTION,
+        nullable=False,
+    )
     file_location: Mapped[str] = mapped_column(Text, nullable=False)
+    comparison_audio_location: Mapped[str | None] = mapped_column(Text, nullable=True)
+    questionnaire_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("organization_questionnaires.id", ondelete="SET NULL"), nullable=True
+    )
+    questionnaire_snapshot: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    questionnaire_answers: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     final_transcript: Mapped[str | None] = mapped_column(Text, nullable=True)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     status: Mapped[TaskStatusEnum] = mapped_column(
@@ -81,6 +106,8 @@ class AnnotationTask(Base, TimestampMixin):
     version: Mapped[int] = mapped_column(default=1, nullable=False)
     last_saved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
+    organization = relationship("Organization")
+    questionnaire = relationship("OrganizationQuestionnaire")
     upload_job = relationship("UploadJob", back_populates="tasks")
     assignee = relationship("User", back_populates="assigned_tasks", foreign_keys=[assignee_id])
     last_tagger = relationship("User", foreign_keys=[last_tagger_id])
@@ -107,11 +134,52 @@ class TaskTranscriptVariant(Base):
     transcript_text: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
-        default=lambda: datetime.now(UTC),
+        default=lambda: datetime.now(timezone.utc),
         nullable=False,
     )
 
     task = relationship("AnnotationTask", back_populates="transcript_variants")
+
+
+class TaskAudioGroupReview(Base, TimestampMixin):
+    __tablename__ = "task_audio_group_reviews"
+    __table_args__ = (
+        UniqueConstraint(
+            "organization_id",
+            "upload_job_id",
+            "group_hash",
+            "assignment_scope_key",
+            name="uq_task_audio_group_reviews_scope",
+        ),
+        Index("ix_task_audio_group_reviews_organization_id", "organization_id"),
+        Index("ix_task_audio_group_reviews_upload_job_id", "upload_job_id"),
+        Index("ix_task_audio_group_reviews_assignee_id", "assignee_id"),
+        Index("ix_task_audio_group_reviews_group_hash", "group_hash"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    organization_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("organizations.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    upload_job_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("upload_jobs.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    group_key: Mapped[str] = mapped_column(Text, nullable=False)
+    group_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    assignee_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=True
+    )
+    assignment_scope_key: Mapped[str] = mapped_column(String(80), nullable=False)
+    transcript: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+
+    organization = relationship("Organization")
+    upload_job = relationship("UploadJob")
+    assignee = relationship("User")
 
 
 class TaskStatusHistory(Base):
@@ -136,7 +204,7 @@ class TaskStatusHistory(Base):
     comment: Mapped[str | None] = mapped_column(Text, nullable=True)
     changed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
-        default=lambda: datetime.now(UTC),
+        default=lambda: datetime.now(timezone.utc),
         nullable=False,
     )
 
@@ -160,7 +228,7 @@ class TaskAuditLog(Base):
     new_values: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
-        default=lambda: datetime.now(UTC),
+        default=lambda: datetime.now(timezone.utc),
         nullable=False,
     )
 

@@ -1,28 +1,19 @@
 "use client";
 
-import type { HiringAssessmentItem, HiringMetadataField, HiringPIIEntry, HiringSubmission } from "@outcomes/shared-types";
+import type { HiringMetadataField, HiringPIIEntry, HiringSubmission } from "@outcomes/shared-types";
 import { useParams } from "next/navigation";
-import { useEffect, useMemo, useState } from "react";
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 
 import { AudioWaveformPlayer } from "@/components/audio-waveform-player";
 import { useAuth } from "@/components/auth-provider";
 import {
   APIError,
-  downloadCandidateHiringAudio,
-  downloadCandidateHiringZip,
   fetchCandidateHiringAssignment,
   patchCandidateHiringSubmission,
+  streamCandidateHiringAudio,
   submitCandidateHiringAssignment,
 } from "@/lib/api";
-
-function saveBlob(blob: Blob, filename: string) {
-  const objectUrl = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  anchor.href = objectUrl;
-  anchor.download = filename;
-  anchor.click();
-  URL.revokeObjectURL(objectUrl);
-}
+import { defaultHiringInstructions } from "@/lib/hiring-instructions";
 
 function metadataReady(fields: HiringMetadataField[], values: Record<string, unknown>) {
   return fields.every((field) => !field.required || String(values[field.key] ?? "").trim() !== "");
@@ -72,24 +63,39 @@ function cleanPIIEntries(entries: HiringPIIEntry[]) {
     .filter((entry) => entry.type && entry.value);
 }
 
+interface CandidateSubmissionDraft {
+  final_transcript: string;
+  pii_text: string;
+  pii_entries: HiringPIIEntry[];
+  notes: string;
+  metadata_values: Record<string, unknown>;
+  pii_reviewed: boolean;
+}
+
+function draftSignature(draft: CandidateSubmissionDraft) {
+  return JSON.stringify(draft);
+}
+
 function submissionReady(
   submission: HiringSubmission | null | undefined,
   fields: HiringMetadataField[],
-  draft?: { transcript: string; piiReviewed: boolean; metadata: Record<string, unknown> }
+  draft?: { transcript: string; piiReviewed: boolean; metadata: Record<string, unknown> },
+  options: { piiEnabled?: boolean } = {}
 ) {
+  const piiEnabled = options.piiEnabled !== false;
   const transcript = draft?.transcript ?? submission?.final_transcript ?? "";
   const piiReviewed = draft?.piiReviewed ?? submission?.pii_reviewed ?? false;
   const metadata = draft?.metadata ?? submission?.metadata_values ?? {};
   return {
     transcript: Boolean(transcript.trim()),
-    pii: piiReviewed,
+    pii: piiEnabled ? piiReviewed : true,
     metadata: metadataReady(fields, metadata),
   };
 }
 
 export default function CandidateHiringAssignmentPage() {
   const { assignmentId } = useParams<{ assignmentId: string }>();
-  const { accessToken, user } = useAuth();
+  const { accessToken, user, activeOrganization } = useAuth();
   const [detail, setDetail] = useState<Awaited<ReturnType<typeof fetchCandidateHiringAssignment>> | null>(null);
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
   const [draftTranscript, setDraftTranscript] = useState("");
@@ -105,9 +111,19 @@ export default function CandidateHiringAssignmentPage() {
   const [saveState, setSaveState] = useState<"saved" | "saving" | "unsaved" | "failed">("saved");
   const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
   const [secondsRemaining, setSecondsRemaining] = useState<number | null>(null);
+  const [instructionsOpen, setInstructionsOpen] = useState(false);
   const [confirmSubmitOpen, setConfirmSubmitOpen] = useState(false);
+  const [itemSearch, setItemSearch] = useState("");
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const deferredItemSearch = useDeferredValue(itemSearch);
+  const saveInFlightRef = useRef(false);
+  const queuedAutoSaveRef = useRef(false);
+  const saveSubmissionRef = useRef<(manual?: boolean) => Promise<boolean>>(async () => false);
+  const latestDraftSignatureRef = useRef("");
+  const metadataEnabled = activeOrganization?.settings.metadata_enabled !== false;
+  const piiEnabled = activeOrganization?.settings.pii_enabled !== false;
+  const hasSideRequirements = metadataEnabled || piiEnabled;
 
   useEffect(() => {
     if (!accessToken || !assignmentId) return;
@@ -128,7 +144,7 @@ export default function CandidateHiringAssignmentPage() {
     return () => {
       cancelled = true;
     };
-  }, [accessToken, assignmentId]);
+  }, [accessToken, activeOrganization?.id, assignmentId]);
 
   const selectedItem = useMemo(
     () => detail?.items.find((item) => item.id === selectedItemId) ?? null,
@@ -138,38 +154,104 @@ export default function CandidateHiringAssignmentPage() {
     () => detail?.submissions.find((submission) => submission.item_id === selectedItemId) ?? null,
     [detail?.submissions, selectedItemId]
   );
+  const submissionsByItemId = useMemo(
+    () => new Map((detail?.submissions ?? []).map((submission) => [submission.item_id, submission])),
+    [detail?.submissions]
+  );
   const readOnly = detail?.status === "SUBMITTED" || detail?.status === "EVALUATED";
+  const assessmentActive = detail?.assessment.status === "ACTIVE";
+  const assessmentInactive = Boolean(detail && !assessmentActive && !readOnly);
   const timeExpired = secondsRemaining !== null && secondsRemaining <= 0 && !readOnly;
-  const editingDisabled = readOnly || timeExpired;
+  const editingDisabled = readOnly || assessmentInactive || timeExpired;
+  const candidateBlockedMessage = assessmentInactive
+    ? "Hiring assessment is not active. Ask an admin to activate it before starting."
+    : timeExpired
+      ? "Time is up. Ask an admin to extend the deadline if you need more time."
+      : null;
+  const visibleError = error && error !== candidateBlockedMessage ? error : null;
   const transcriptWordCount = draftTranscript.trim() ? draftTranscript.trim().split(/\s+/).length : 0;
-  const completedItems = detail?.submissions.filter(
-    (submission) =>
-      submission.final_transcript.trim() &&
-      submission.pii_reviewed &&
-      metadataReady(detail.assessment.metadata_schema, submission.metadata_values)
-  ).length ?? 0;
+  const selectedItemIndex = detail?.items.findIndex((item) => item.id === selectedItemId) ?? -1;
+  const searchNeedle = deferredItemSearch.trim().toLowerCase();
+  const filteredItems = useMemo(
+    () =>
+      (detail?.items ?? []).filter((item) => {
+        if (!searchNeedle) return true;
+        return `${item.original_filename} ${item.external_id ?? ""}`.toLowerCase().includes(searchNeedle);
+      }),
+    [detail?.items, searchNeedle]
+  );
+  const visibleQueueItems = filteredItems.slice(0, 300);
+  const nextItemAfterSelected = useMemo(() => {
+    if (!detail || !selectedItemId) return null;
+    const currentFilteredIndex = filteredItems.findIndex((item) => item.id === selectedItemId);
+    const queue = currentFilteredIndex >= 0 ? filteredItems : detail.items;
+    const currentIndex = currentFilteredIndex >= 0 ? currentFilteredIndex : queue.findIndex((item) => item.id === selectedItemId);
+    return currentIndex >= 0 ? queue[currentIndex + 1] ?? null : null;
+  }, [detail, filteredItems, selectedItemId]);
+  function readinessForSubmission(submission: HiringSubmission) {
+    const metadataFields = metadataEnabled ? detail?.assessment.metadata_schema ?? [] : [];
+    return submissionReady(
+      submission,
+      metadataFields,
+      submission.id === selectedSubmission?.id
+        ? {
+            transcript: draftTranscript,
+            piiReviewed,
+            metadata: draftMetadata,
+          }
+        : undefined,
+      { piiEnabled }
+    );
+  }
+
+  const completedItems = detail?.submissions.filter((submission) => {
+    const readiness = readinessForSubmission(submission);
+    return readiness.transcript && readiness.pii && readiness.metadata;
+  }).length ?? 0;
   const allReady = Boolean(
     detail &&
       detail.submissions.length > 0 &&
-      detail.submissions.every(
-        (submission) =>
-          submission.final_transcript.trim() &&
-          submission.pii_reviewed &&
-          metadataReady(detail.assessment.metadata_schema, submission.metadata_values)
-      )
+      detail.submissions.every((submission) => {
+        const readiness = readinessForSubmission(submission);
+        return readiness.transcript && readiness.pii && readiness.metadata;
+      })
   );
-  const currentReadiness = submissionReady(selectedSubmission, detail?.assessment.metadata_schema ?? [], {
-    transcript: draftTranscript,
-    piiReviewed,
-    metadata: draftMetadata,
-  });
+  const activeMetadataSchema = metadataEnabled ? detail?.assessment.metadata_schema ?? [] : [];
+  const currentReadiness = submissionReady(
+    selectedSubmission,
+    activeMetadataSchema,
+    {
+      transcript: draftTranscript,
+      piiReviewed,
+      metadata: draftMetadata,
+    },
+    { piiEnabled }
+  );
+  const candidateInstructions = detail ? detail.assessment.instructions.trim() || defaultHiringInstructions : "";
+  const reviewedPIIEntries = useMemo(() => cleanPIIEntries(draftPIIEntries), [draftPIIEntries]);
+  const piiEntryCount = reviewedPIIEntries.length;
+  const piiStatusText = piiReviewed ? "PII review complete" : "PII review required";
+  const autoSaveText =
+    saveState === "saving"
+      ? "Auto-saving changes..."
+      : saveState === "failed"
+        ? "Auto-save failed. Use Save now."
+        : saveState === "unsaved"
+          ? "Changes will auto-save shortly"
+          : `Auto-saved ${formatDateTime(lastSavedAt)}`;
   const submitSummary = detail?.items.map((item) => {
-    const submission = detail.submissions.find((candidate) => candidate.item_id === item.id);
+    const submission = submissionsByItemId.get(item.id);
     return {
       item,
-      readiness: submissionReady(submission, detail.assessment.metadata_schema),
+      readiness: submission
+        ? readinessForSubmission(submission)
+        : submissionReady(submission, activeMetadataSchema, undefined, { piiEnabled }),
     };
   }) ?? [];
+
+  useEffect(() => {
+    setInstructionsOpen(Boolean(candidateInstructions));
+  }, [detail?.id, candidateInstructions]);
 
   useEffect(() => {
     if (!selectedSubmission) return;
@@ -185,6 +267,17 @@ export default function CandidateHiringAssignmentPage() {
     setMessage(null);
     setError(null);
   }, [selectedSubmission?.id]);
+
+  useEffect(() => {
+    latestDraftSignatureRef.current = draftSignature({
+      final_transcript: draftTranscript,
+      pii_text: draftPIIText,
+      pii_entries: reviewedPIIEntries,
+      notes: draftNotes,
+      metadata_values: draftMetadata,
+      pii_reviewed: piiReviewed,
+    });
+  }, [draftMetadata, draftNotes, draftPIIText, draftTranscript, piiReviewed, reviewedPIIEntries]);
 
   useEffect(() => {
     setSecondsRemaining(detail?.seconds_remaining ?? null);
@@ -208,14 +301,21 @@ export default function CandidateHiringAssignmentPage() {
   }, []);
 
   useEffect(() => {
-    if (!accessToken || !selectedItem) return;
+    if (!accessToken || !selectedItem || editingDisabled) {
+      setAudioBusy(false);
+      setAudioUrl((previous) => {
+        if (previous) URL.revokeObjectURL(previous);
+        return null;
+      });
+      return;
+    }
     let cancelled = false;
     setAudioBusy(true);
     setAudioUrl((previous) => {
       if (previous) URL.revokeObjectURL(previous);
       return null;
     });
-    void downloadCandidateHiringAudio(accessToken, assignmentId, selectedItem.id)
+    void streamCandidateHiringAudio(accessToken, assignmentId, selectedItem.id)
       .then((response) => {
         if (cancelled) return;
         setAudioUrl(URL.createObjectURL(response.blob));
@@ -230,7 +330,7 @@ export default function CandidateHiringAssignmentPage() {
     return () => {
       cancelled = true;
     };
-  }, [accessToken, assignmentId, selectedItem?.id]);
+  }, [accessToken, assignmentId, selectedItem?.id, editingDisabled]);
 
   async function refresh() {
     if (!accessToken) return;
@@ -244,66 +344,89 @@ export default function CandidateHiringAssignmentPage() {
     return () => window.clearInterval(intervalId);
   }, [accessToken, assignmentId, readOnly]);
 
-  async function downloadAudio(item: HiringAssessmentItem) {
-    if (!accessToken) return;
-    setBusy(true);
-    try {
-      const response = await downloadCandidateHiringAudio(accessToken, assignmentId, item.id);
-      saveBlob(response.blob, response.filename);
-      setError(null);
-    } catch (err) {
-      setError(err instanceof APIError ? err.message : "Audio download failed");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function downloadAll() {
-    if (!accessToken) return;
-    setBusy(true);
-    try {
-      const response = await downloadCandidateHiringZip(accessToken, assignmentId);
-      saveBlob(response.blob, response.filename);
-      setError(null);
-    } catch (err) {
-      setError(err instanceof APIError ? err.message : "ZIP download failed");
-    } finally {
-      setBusy(false);
-    }
-  }
-
   function markDirty() {
     setDraftDirty(true);
     setSaveState("unsaved");
     setMessage(null);
   }
 
-  async function saveSubmission(manual = true) {
-    if (!accessToken || !selectedSubmission || editingDisabled) return;
-    if (!manual && !draftDirty) return;
+  async function saveSubmission(manual = true): Promise<boolean> {
+    if (!accessToken || !selectedSubmission || editingDisabled) return false;
+    if (!manual && !draftDirty) return true;
+    if (saveInFlightRef.current) {
+      queuedAutoSaveRef.current = true;
+      setSaveState("saving");
+      return false;
+    }
+    const draftSnapshot: CandidateSubmissionDraft = {
+      final_transcript: draftTranscript,
+      pii_text: draftPIIText,
+      pii_entries: reviewedPIIEntries,
+      notes: draftNotes,
+      metadata_values: draftMetadata,
+      pii_reviewed: piiReviewed,
+    };
+    const savedSignature = draftSignature(draftSnapshot);
+    saveInFlightRef.current = true;
     if (manual) setBusy(true);
     setSaveState("saving");
     try {
-      const updated = await patchCandidateHiringSubmission(accessToken, selectedSubmission.id, {
+      const payload: Parameters<typeof patchCandidateHiringSubmission>[2] = {
         version: selectedSubmission.version,
-        final_transcript: draftTranscript,
-        pii_text: draftPIIText,
-        pii_entries: cleanPIIEntries(draftPIIEntries),
-        notes: draftNotes,
-        metadata_values: draftMetadata,
-        pii_reviewed: piiReviewed,
-      });
+        final_transcript: draftSnapshot.final_transcript,
+        notes: draftSnapshot.notes,
+      };
+      if (piiEnabled) {
+        payload.pii_text = draftSnapshot.pii_text;
+        payload.pii_entries = draftSnapshot.pii_entries;
+        payload.pii_reviewed = draftSnapshot.pii_reviewed;
+      }
+      if (metadataEnabled) {
+        payload.metadata_values = draftSnapshot.metadata_values;
+      }
+      const updated = await patchCandidateHiringSubmission(accessToken, selectedSubmission.id, payload);
+      const nextSubmission = updated.submissions.find((submission) => submission.id === selectedSubmission.id);
+      const hasNewerDraft = latestDraftSignatureRef.current !== savedSignature;
       setDetail(updated);
-      setDraftDirty(false);
-      setSaveState("saved");
-      setLastSavedAt(new Date().toISOString());
+      setDraftDirty(hasNewerDraft);
+      setSaveState(hasNewerDraft ? "unsaved" : "saved");
+      setLastSavedAt(nextSubmission?.last_saved_at ?? new Date().toISOString());
+      if (hasNewerDraft) queuedAutoSaveRef.current = true;
       if (manual) setMessage("Saved");
       setError(null);
+      return true;
     } catch (err) {
       setSaveState("failed");
       setError(err instanceof APIError ? err.message : "Save failed");
+      return false;
     } finally {
+      saveInFlightRef.current = false;
       if (manual) setBusy(false);
+      if (queuedAutoSaveRef.current && !editingDisabled) {
+        queuedAutoSaveRef.current = false;
+        window.setTimeout(() => void saveSubmissionRef.current(false), 0);
+      }
+    }
+  }
+
+  useEffect(() => {
+    saveSubmissionRef.current = saveSubmission;
+  });
+
+  async function selectItem(itemId: string) {
+    if (itemId === selectedItemId) return;
+    if (draftDirty && !editingDisabled) {
+      const saved = await saveSubmission(false);
+      if (!saved) return;
+    }
+    setSelectedItemId(itemId);
+  }
+
+  async function saveAndAdvance() {
+    const saved = await saveSubmission(true);
+    if (!saved) return;
+    if (nextItemAfterSelected) {
+      setSelectedItemId(nextItemAfterSelected.id);
     }
   }
 
@@ -311,6 +434,38 @@ export default function CandidateHiringAssignmentPage() {
     if (!draftDirty || editingDisabled || !selectedSubmission) return;
     const timeoutId = window.setTimeout(() => void saveSubmission(false), 1800);
     return () => window.clearTimeout(timeoutId);
+  }, [
+    draftDirty,
+    editingDisabled,
+    selectedSubmission?.id,
+    selectedSubmission?.version,
+    draftTranscript,
+    draftPIIText,
+    draftPIIEntries,
+    draftNotes,
+    draftMetadata,
+    piiReviewed,
+  ]);
+
+  useEffect(() => {
+    function saveBeforeLeaving() {
+      if (document.visibilityState === "hidden" && draftDirty && !editingDisabled && selectedSubmission) {
+        void saveSubmission(false);
+      }
+    }
+
+    function saveBeforePageHide() {
+      if (draftDirty && !editingDisabled && selectedSubmission) {
+        void saveSubmission(false);
+      }
+    }
+
+    document.addEventListener("visibilitychange", saveBeforeLeaving);
+    window.addEventListener("pagehide", saveBeforePageHide);
+    return () => {
+      document.removeEventListener("visibilitychange", saveBeforeLeaving);
+      window.removeEventListener("pagehide", saveBeforePageHide);
+    };
   }, [
     draftDirty,
     editingDisabled,
@@ -343,7 +498,8 @@ export default function CandidateHiringAssignmentPage() {
   async function prepareSubmit() {
     if (!detail || !allReady || editingDisabled) return;
     if (draftDirty) {
-      await saveSubmission(false);
+      const saved = await saveSubmission(false);
+      if (!saved) return;
     }
     setConfirmSubmitOpen(true);
   }
@@ -353,126 +509,139 @@ export default function CandidateHiringAssignmentPage() {
   }
 
   return (
-    <section className="animate-fade-in space-y-4">
-      <div
-        aria-label="Hiring test watermark"
-        className="pointer-events-none rounded-xl border border-[#e6dcf2] bg-white/80 px-3 py-2 text-xs font-semibold uppercase tracking-[0.12em] text-[#514a70]"
-      >
-        Hiring test | {user?.email ?? "signed-in candidate"} | {detail.assessment.title}
-      </div>
-
-      <div className="rounded-[1.35rem] border border-[#e4e7ee] bg-[linear-gradient(135deg,#ffffff_0%,#f6f8fb_100%)] shadow-[0_22px_48px_-40px_rgba(15,23,42,0.45)]">
-        <div className="p-5 sm:p-6">
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div>
-              <p className="text-[11px] font-semibold uppercase tracking-[0.18em] text-[#6b7280]">Candidate Workspace</p>
-              <div className="mt-1 flex flex-wrap items-center gap-2">
-                <h1 className="oa-title text-xl font-semibold">{detail.assessment.title}</h1>
-                <span className="rounded-full border border-[#dbeafe] bg-[#eff6ff] px-2.5 py-1 text-xs font-semibold text-[#1d4ed8]">
-                  {detail.status}
-                </span>
-              </div>
-              {detail.assessment.instructions ? (
-                <p className="mt-2 max-w-3xl text-sm leading-6 text-[#5f5b79]">{detail.assessment.instructions}</p>
-              ) : null}
-            </div>
-            <div className="flex flex-wrap gap-2">
-              <button type="button" onClick={downloadAll} disabled={busy || editingDisabled} className="oa-btn-secondary px-3 py-2 text-sm disabled:opacity-50">
-                Download All
-              </button>
-              <button type="button" onClick={prepareSubmit} disabled={busy || editingDisabled || !allReady} className="oa-btn-primary px-4 py-2 text-sm font-semibold disabled:cursor-not-allowed disabled:opacity-50">
-                {readOnly ? "Submitted" : "Submit Test"}
-              </button>
+    <section className="animate-fade-in space-y-3 xl:flex xl:h-[calc(100vh-154px)] xl:min-h-[660px] xl:flex-col xl:overflow-hidden">
+      <div className="rounded-xl border border-[#e4e7ee] bg-white shadow-[0_18px_40px_-34px_rgba(15,23,42,0.55)]">
+        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="oa-title truncate text-lg font-semibold">{detail.assessment.title}</h1>
+              <span className="rounded-full border border-[#dbeafe] bg-[#eff6ff] px-2 py-0.5 text-[11px] font-semibold text-[#1d4ed8]">
+                {detail.status}
+              </span>
+              <span className="rounded-full border border-[#e2e8f0] bg-[#f8fafc] px-2 py-0.5 text-[11px] font-medium text-[#475569]">
+                {user?.email ?? "candidate"}
+              </span>
             </div>
           </div>
-
-          <div className="mt-4 flex flex-wrap items-center gap-2">
-            <span className="rounded-full border border-[#e2e8f0] bg-white px-3 py-1 text-xs font-medium text-[#374151]">
-              Due {formatDeadline(detail.assessment.due_at, detail.assessment.due_date)}
-            </span>
-            <span className="rounded-full border border-[#e2e8f0] bg-white px-3 py-1 text-xs font-medium text-[#374151]">
-              Deadline {detail.submission_deadline_at ? formatDateTime(detail.submission_deadline_at) : "No deadline"}
-            </span>
-            <span className="rounded-full border border-[#e2e8f0] bg-white px-3 py-1 text-xs font-medium text-[#374151]">
-              {completedItems}/{detail.items.length} audio completed
-            </span>
-            <span className="rounded-full border border-[#e2e8f0] bg-white px-3 py-1 text-xs font-medium text-[#374151]">
-              {transcriptWordCount} words in current transcript
-            </span>
-            <span className={`rounded-full border px-3 py-1 text-xs font-medium ${timeExpired ? "border-[#f0c8c8] bg-[#fff3f3] text-[#a13a3a]" : "border-[#e2e8f0] bg-white text-[#374151]"}`}>
-              Time {formatDuration(secondsRemaining)}
-            </span>
-            <span className="rounded-full border border-[#e2e8f0] bg-white px-3 py-1 text-xs font-medium text-[#374151]">
-              {saveState === "saving" ? "Saving..." : saveState === "failed" ? "Autosave failed" : saveState === "unsaved" ? "Unsaved edits" : `Saved ${formatDateTime(lastSavedAt)}`}
-            </span>
+          <div className="flex flex-wrap items-center gap-2">
+            {candidateInstructions ? (
+              <button type="button" onClick={() => setInstructionsOpen(true)} className="oa-btn-secondary px-3 py-1.5 text-sm">
+                Instructions
+              </button>
+            ) : null}
+            <button type="button" onClick={prepareSubmit} disabled={busy || editingDisabled || !allReady} className="oa-btn-primary px-4 py-1.5 text-sm font-semibold disabled:cursor-not-allowed disabled:opacity-50">
+              {readOnly ? "Submitted" : "Submit Test"}
+            </button>
           </div>
+        </div>
+        <div className="grid gap-px border-t border-[#eef2f7] bg-[#eef2f7] text-xs sm:grid-cols-3 xl:grid-cols-6">
+          <MetricTile label="Progress" value={`${completedItems}/${detail.items.length}`} />
+          <MetricTile label="Selected" value={selectedItemIndex >= 0 ? `${selectedItemIndex + 1}/${detail.items.length}` : "--"} />
+          <MetricTile label="Words" value={String(transcriptWordCount)} />
+          <MetricTile label="Time left" value={formatDuration(secondsRemaining)} tone={timeExpired ? "danger" : "default"} />
+          <MetricTile label="Deadline" value={detail.submission_deadline_at ? formatDateTime(detail.submission_deadline_at) : "No deadline"} />
+          <MetricTile label="Save" value={saveState === "saving" ? "Saving" : saveState === "failed" ? "Failed" : saveState === "unsaved" ? "Unsaved" : "Saved"} />
         </div>
       </div>
 
-      {error ? <p className="rounded-lg border border-[#f0c8c8] bg-[#fff3f3] px-3 py-2 text-sm text-[#a13a3a]">{error}</p> : null}
-      {message ? <p className="rounded-lg border border-[#c8e6d4] bg-[#f0fbf4] px-3 py-2 text-sm text-[#236140]">{message}</p> : null}
+      {(candidateBlockedMessage || visibleError || message) ? (
+        <div className="space-y-2">
+          {candidateBlockedMessage ? <p className="rounded-lg border border-[#f0c8c8] bg-[#fff3f3] px-3 py-2 text-sm text-[#a13a3a]">{candidateBlockedMessage}</p> : null}
+          {visibleError ? <p className="rounded-lg border border-[#f0c8c8] bg-[#fff3f3] px-3 py-2 text-sm text-[#a13a3a]">{visibleError}</p> : null}
+          {message ? <p className="rounded-lg border border-[#c8e6d4] bg-[#f0fbf4] px-3 py-2 text-sm text-[#236140]">{message}</p> : null}
+        </div>
+      ) : null}
 
-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-[280px_minmax(0,1fr)]">
-        <aside className="space-y-2">
-          {detail.items.map((item) => {
-            const submission = detail.submissions.find((candidate) => candidate.item_id === item.id);
-            const checklist = submissionReady(submission, detail.assessment.metadata_schema);
-            const ready = checklist.transcript && checklist.pii && checklist.metadata;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setSelectedItemId(item.id)}
-                className={`w-full rounded-xl border p-3 text-left text-sm transition ${
-                  item.id === selectedItemId ? "border-[#b99bde] bg-white" : "border-[#eee5f8] bg-[#fbf8ff]"
-                }`}
-              >
-                <span className="block font-semibold text-[#1f1b3f]">{item.original_filename}</span>
-                <span className={`mt-1 inline-block text-xs ${ready ? "text-[#236140]" : "text-[#8a5b1e]"}`}>
-                  {ready ? "Ready" : "Needs work"}
-                </span>
-                <span className="mt-2 grid grid-cols-3 gap-1 text-[11px]">
-                  <span className={checklist.transcript ? "text-[#236140]" : "text-[#8a5b1e]"}>Transcript</span>
-                  <span className={checklist.pii ? "text-[#236140]" : "text-[#8a5b1e]"}>PII</span>
-                  <span className={checklist.metadata ? "text-[#236140]" : "text-[#8a5b1e]"}>Metadata</span>
-                </span>
-              </button>
-            );
-          })}
+      <div className="grid grid-cols-1 gap-3 xl:min-h-0 xl:flex-1 xl:grid-cols-[320px_minmax(0,1fr)]">
+        <aside className="oa-card flex min-h-[320px] flex-col overflow-hidden p-3 xl:min-h-0">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h2 className="oa-title text-sm font-semibold">Audio Queue</h2>
+              <p className="text-xs text-[#6b7280]">{filteredItems.length} shown</p>
+            </div>
+            <span className="rounded-full bg-[#f3ebff] px-2 py-1 text-xs font-semibold text-[#5d3f84]">
+              {Math.round((completedItems / Math.max(detail.items.length, 1)) * 100)}%
+            </span>
+          </div>
+          <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-[#ece5f6]">
+            <div className="h-full rounded-full bg-[#241f43]" style={{ width: `${Math.round((completedItems / Math.max(detail.items.length, 1)) * 100)}%` }} />
+          </div>
+          <input
+            className="oa-input mt-3 h-9 text-sm"
+            placeholder="Search audio"
+            value={itemSearch}
+            onChange={(event) => setItemSearch(event.target.value)}
+          />
+          <div className="mt-3 min-h-0 flex-1 space-y-1 overflow-y-auto pr-1">
+            {visibleQueueItems.map((item) => {
+              const submission = submissionsByItemId.get(item.id);
+              const checklist = submissionReady(submission, activeMetadataSchema, undefined, { piiEnabled });
+              const ready = checklist.transcript && checklist.pii && checklist.metadata;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => void selectItem(item.id)}
+                  className={`w-full rounded-lg border px-2 py-2 text-left text-xs transition ${
+                    item.id === selectedItemId ? "border-[#b99bde] bg-white shadow-sm" : "border-[#eee5f8] bg-[#fbf8ff] hover:bg-white"
+                  }`}
+                >
+                  <span className="block truncate font-semibold text-[#1f1b3f]" title={item.original_filename}>{item.original_filename}</span>
+                  <span className="mt-1 flex items-center justify-between gap-2">
+                    <span className={ready ? "font-medium text-[#236140]" : "font-medium text-[#8a5b1e]"}>
+                      {ready ? "Ready" : "Needs work"}
+                    </span>
+                    <span className="flex gap-1">
+                      <StatusDot ready={checklist.transcript} label="Transcript" />
+                      {piiEnabled ? <StatusDot ready={checklist.pii} label="PII" /> : null}
+                      {metadataEnabled ? <StatusDot ready={checklist.metadata} label="Metadata" /> : null}
+                    </span>
+                  </span>
+                </button>
+              );
+            })}
+            {filteredItems.length > visibleQueueItems.length ? (
+              <p className="rounded-lg border border-[#eee5f8] bg-white px-2 py-2 text-xs text-[#6b7280]">
+                Showing first {visibleQueueItems.length}. Search to narrow the queue.
+              </p>
+            ) : null}
+            {filteredItems.length === 0 ? (
+              <p className="rounded-lg border border-[#eee5f8] bg-white px-2 py-2 text-xs text-[#6b7280]">No audio matches this search.</p>
+            ) : null}
+          </div>
         </aside>
 
         {selectedItem && selectedSubmission ? (
-          <div className="space-y-4">
-            <div className="oa-card p-4">
-              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h2 className="oa-title text-sm font-semibold uppercase tracking-[0.1em] text-[#4b5563]">Audio</h2>
-                  <p className="mt-1 text-sm font-semibold text-[#1f1b3f]">{selectedItem.original_filename}</p>
+          <div className="min-h-0 space-y-3 xl:overflow-y-auto xl:pr-1">
+            <div className="oa-card p-3">
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <h2 className="oa-title text-xs font-semibold uppercase tracking-[0.1em] text-[#4b5563]">Audio</h2>
+                  <p className="mt-0.5 truncate text-sm font-semibold text-[#1f1b3f]" title={selectedItem.original_filename}>{selectedItem.original_filename}</p>
                 </div>
-                <button type="button" onClick={() => void downloadAudio(selectedItem)} disabled={busy || editingDisabled} className="oa-btn-secondary px-3 py-2 text-sm disabled:opacity-50">
-                  Download
-                </button>
               </div>
-              <div className="mb-3 grid gap-2 text-xs text-[#4b5563] sm:grid-cols-3">
+              <div className="mb-2 grid gap-2 text-xs text-[#4b5563] sm:grid-cols-3">
                 <ChecklistPill label="Transcript" ready={currentReadiness.transcript} />
-                <ChecklistPill label="PII reviewed" ready={currentReadiness.pii} />
-                <ChecklistPill label="Metadata" ready={currentReadiness.metadata} />
+                {piiEnabled ? <ChecklistPill label="PII reviewed" ready={currentReadiness.pii} /> : null}
+                {metadataEnabled ? <ChecklistPill label="Metadata" ready={currentReadiness.metadata} /> : null}
               </div>
-              {audioBusy ? (
+              {candidateBlockedMessage ? (
+                <div className="rounded-xl border border-[#f0c8c8] bg-[#fff8f8] px-3 py-4 text-sm text-[#8a3434]">{candidateBlockedMessage}</div>
+              ) : audioBusy ? (
                 <div className="rounded-xl border border-[#e5e7eb] bg-[#f8fafc] px-3 py-4 text-sm text-[#5f5b79]">Loading audio...</div>
               ) : (
                 <AudioWaveformPlayer audioUrl={audioUrl} />
               )}
             </div>
 
-            <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1.55fr)_minmax(340px,0.95fr)]">
-              <div className="space-y-4">
-                <div className="oa-card p-4 sm:p-5">
+            <div className={`grid grid-cols-1 gap-3 ${hasSideRequirements ? "2xl:grid-cols-[minmax(0,1.25fr)_390px]" : ""}`}>
+              <div className="space-y-3">
+                <div className="oa-card p-3">
                   <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                     <label className="oa-title text-sm font-semibold" htmlFor="candidate-transcript">
                       Final Transcript
                     </label>
-                    <span className="text-xs text-[#6b7280]">Type the transcript manually</span>
+                    <span className="text-xs text-[#6b7280]">Manual entry</span>
                   </div>
                   <textarea
                     id="candidate-transcript"
@@ -483,13 +652,13 @@ export default function CandidateHiringAssignmentPage() {
                       markDirty();
                     }}
                     disabled={editingDisabled}
-                    rows={14}
-                    className="oa-textarea min-h-[460px] bg-white font-mono text-[15px] disabled:bg-[#f5f2f8]"
+                    rows={10}
+                    className="oa-textarea min-h-[320px] bg-white font-mono text-[15px] disabled:bg-[#f5f2f8] xl:min-h-[360px]"
                     placeholder="Start typing the transcript from the audio..."
                   />
                 </div>
 
-                <div className="oa-card p-4">
+                <div className="oa-card p-3">
                   <label className="text-sm font-semibold text-[#332d53]" htmlFor="candidate-notes">
                     Notes to evaluator
                   </label>
@@ -501,35 +670,61 @@ export default function CandidateHiringAssignmentPage() {
                       markDirty();
                     }}
                     disabled={editingDisabled}
-                    className="oa-textarea mt-2 min-h-[88px] disabled:bg-[#f5f2f8]"
+                    className="oa-textarea mt-2 min-h-[72px] disabled:bg-[#f5f2f8]"
                     placeholder="Optional context about unclear speech, uncertainty, or assumptions."
                   />
                 </div>
               </div>
 
-              <div className="space-y-4">
-                <div className="oa-card p-4">
+              {hasSideRequirements ? (
+              <div className="space-y-3">
+                {piiEnabled ? (
+                <div className="oa-card p-3">
                   <div className="flex flex-wrap items-center justify-between gap-3">
-                    <h3 className="oa-title text-base font-semibold">PII Answer</h3>
-                    <label className="flex items-center gap-2 text-xs text-[#5f5b79]">
-                      <input
-                        type="checkbox"
-                        checked={piiReviewed}
+                    <div>
+                      <h3 className="oa-title text-base font-semibold">PII Answer</h3>
+                      <p className="mt-0.5 text-xs font-medium text-[#6b7280]">{piiEntryCount} PII row{piiEntryCount === 1 ? "" : "s"} captured</p>
+                    </div>
+                  </div>
+                  <div
+                    className={`mt-3 rounded-xl border px-3 py-3 ${
+                      piiReviewed
+                        ? "border-[#a7dfb8] bg-[#f0fbf4]"
+                        : "border-[#f2c083] bg-[#fff8ec]"
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[#6f6688]">Review status</p>
+                        <p className={`mt-1 text-sm font-semibold ${piiReviewed ? "text-[#236140]" : "text-[#8a5b1e]"}`}>
+                          {piiStatusText}
+                        </p>
+                        <p className="mt-1 text-xs text-[#5f5b79]">Required before this audio can be submitted.</p>
+                      </div>
+                      <button
+                        type="button"
+                        aria-pressed={piiReviewed}
                         disabled={editingDisabled}
-                        onChange={(event) => {
-                          setPiiReviewed(event.target.checked);
+                        onClick={() => {
+                          setPiiReviewed((previous) => !previous);
                           markDirty();
                         }}
-                      />
-                      Reviewed
-                    </label>
+                        className={`rounded-lg border px-4 py-2 text-sm font-semibold transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                          piiReviewed
+                            ? "border-[#91d5a9] bg-white text-[#236140] hover:bg-[#f7fff9]"
+                            : "border-[#c47a20] bg-[#8a5b1e] text-white hover:bg-[#744b18]"
+                        }`}
+                      >
+                        {piiReviewed ? "Reviewed" : "Mark PII reviewed"}
+                      </button>
+                    </div>
                   </div>
                   <div className="mt-3 space-y-2">
                     {draftPIIEntries.map((entry, index) => (
                       <div key={index} className="rounded-lg border border-[#e5dbf1] bg-[#fbf8ff] p-2">
                         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                           <input
-                            className="oa-input"
+                            className="oa-input h-9"
                             placeholder="PII type"
                             value={entry.type}
                             disabled={editingDisabled}
@@ -540,7 +735,7 @@ export default function CandidateHiringAssignmentPage() {
                             }}
                           />
                           <input
-                            className="oa-input"
+                            className="oa-input h-9"
                             placeholder="Value heard"
                             value={entry.value}
                             disabled={editingDisabled}
@@ -551,7 +746,7 @@ export default function CandidateHiringAssignmentPage() {
                             }}
                           />
                           <input
-                            className="oa-input"
+                            className="oa-input h-9"
                             placeholder="Approx time"
                             value={entry.timestamp ?? ""}
                             disabled={editingDisabled}
@@ -562,7 +757,7 @@ export default function CandidateHiringAssignmentPage() {
                             }}
                           />
                           <input
-                            className="oa-input"
+                            className="oa-input h-9"
                             placeholder="Notes"
                             value={entry.notes ?? ""}
                             disabled={editingDisabled}
@@ -595,7 +790,7 @@ export default function CandidateHiringAssignmentPage() {
                         setPiiReviewed(false);
                         markDirty();
                       }}
-                      className="oa-btn-secondary px-3 py-2 text-sm disabled:opacity-50"
+                      className="oa-btn-secondary px-3 py-1.5 text-sm disabled:opacity-50"
                     >
                       Add PII Row
                     </button>
@@ -609,14 +804,16 @@ export default function CandidateHiringAssignmentPage() {
                       markDirty();
                     }}
                     disabled={editingDisabled}
-                    className="oa-textarea mt-3 min-h-[100px] disabled:bg-[#f5f2f8]"
+                    className="oa-textarea mt-3 min-h-[84px] disabled:bg-[#f5f2f8]"
                     placeholder="Optional: write None or add extra PII notes."
                   />
                 </div>
+                ) : null}
 
-                <div className="oa-card p-4">
+                {metadataEnabled ? (
+                <div className="oa-card p-3">
                   <h3 className="oa-title text-base font-semibold">Metadata</h3>
-                  <div className="mt-3 space-y-3">
+                  <div className="mt-3 grid gap-3 sm:grid-cols-2 2xl:grid-cols-1">
                     {detail.assessment.metadata_schema.length === 0 ? (
                       <p className="text-sm text-[#5f5b79]">No metadata fields configured.</p>
                     ) : (
@@ -657,17 +854,45 @@ export default function CandidateHiringAssignmentPage() {
                     )}
                   </div>
                 </div>
+                ) : null}
               </div>
+              ) : null}
             </div>
 
-            <div className="sticky bottom-8 z-10 flex justify-end">
-              <button type="button" onClick={() => void saveSubmission(true)} disabled={busy || editingDisabled} className="oa-btn-primary px-5 py-2.5 text-sm font-semibold disabled:opacity-50">
-                Save Item
+            <div className="sticky bottom-0 z-10 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#e4dcf0] bg-white/95 px-3 py-2 shadow-[0_-16px_32px_-28px_rgba(18,13,40,0.6)] backdrop-blur">
+              <span className={`text-xs font-semibold ${saveState === "failed" ? "text-[#a13a3a]" : saveState === "saved" ? "text-[#236140]" : "text-[#5f5b79]"}`}>
+                {autoSaveText}
+              </span>
+              <button type="button" onClick={() => void saveAndAdvance()} disabled={busy || editingDisabled || saveState === "saving"} className="oa-btn-primary px-5 py-2 text-sm font-semibold disabled:opacity-50">
+                {nextItemAfterSelected ? "Save & Next" : "Save now"}
               </button>
             </div>
           </div>
         ) : null}
       </div>
+      {instructionsOpen && candidateInstructions ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#17142b]/40 px-4 py-6">
+          <section role="dialog" aria-modal="true" aria-labelledby="candidate-instructions-title" className="oa-card max-h-[88vh] w-full max-w-2xl overflow-auto p-5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#7a7395]">Hiring test</p>
+                <h2 id="candidate-instructions-title" className="oa-title text-lg font-semibold">Instructions</h2>
+              </div>
+              <button type="button" className="oa-btn-quiet px-2.5 py-1 text-sm" onClick={() => setInstructionsOpen(false)}>
+                Close
+              </button>
+            </div>
+            <div className="mt-4 whitespace-pre-wrap rounded-xl border border-[#eee5f8] bg-[#fbf8ff] p-4 text-sm leading-6 text-[#1f1b3f]">
+              {candidateInstructions}
+            </div>
+            <div className="mt-4 flex justify-end">
+              <button type="button" className="oa-btn-primary px-4 py-2 text-sm font-semibold" onClick={() => setInstructionsOpen(false)}>
+                Start test
+              </button>
+            </div>
+          </section>
+        </div>
+      ) : null}
       {confirmSubmitOpen ? (
         <div className="fixed inset-0 z-40 flex items-center justify-center bg-[#17142b]/40 px-4 py-6">
           <section className="oa-card max-h-[90vh] w-full max-w-2xl overflow-auto p-5">
@@ -686,8 +911,8 @@ export default function CandidateHiringAssignmentPage() {
                   <p className="font-semibold text-[#1f1b3f]">{item.original_filename}</p>
                   <div className="mt-2 grid gap-2 text-xs sm:grid-cols-3">
                     <ChecklistPill label="Transcript" ready={readiness.transcript} />
-                    <ChecklistPill label="PII reviewed" ready={readiness.pii} />
-                    <ChecklistPill label="Metadata" ready={readiness.metadata} />
+                    {piiEnabled ? <ChecklistPill label="PII reviewed" ready={readiness.pii} /> : null}
+                    {metadataEnabled ? <ChecklistPill label="Metadata" ready={readiness.metadata} /> : null}
                   </div>
                 </div>
               ))}
@@ -712,5 +937,26 @@ function ChecklistPill({ label, ready }: { label: string; ready: boolean }) {
     <span className={`rounded-lg border px-2.5 py-1.5 font-semibold ${ready ? "border-[#bfe5cb] bg-[#f1fbf5] text-[#266544]" : "border-[#ffd9a8] bg-[#fff8ec] text-[#925b17]"}`}>
       {label}: {ready ? "Done" : "Missing"}
     </span>
+  );
+}
+
+function MetricTile({ label, value, tone = "default" }: { label: string; value: string; tone?: "default" | "danger" }) {
+  return (
+    <div className="bg-white px-3 py-2">
+      <p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-[#7a7395]">{label}</p>
+      <p className={`mt-0.5 truncate text-xs font-semibold ${tone === "danger" ? "text-[#a13a3a]" : "text-[#1f1b3f]"}`} title={value}>
+        {value}
+      </p>
+    </div>
+  );
+}
+
+function StatusDot({ ready, label }: { ready: boolean; label: string }) {
+  return (
+    <span
+      aria-label={`${label}: ${ready ? "done" : "missing"}`}
+      title={`${label}: ${ready ? "done" : "missing"}`}
+      className={`h-2 w-2 rounded-full ${ready ? "bg-[#2f8a56]" : "bg-[#c47a20]"}`}
+    />
   );
 }

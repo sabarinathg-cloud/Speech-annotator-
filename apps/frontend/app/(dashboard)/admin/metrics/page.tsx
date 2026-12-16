@@ -7,6 +7,7 @@ import { useEffect, useMemo, useState } from "react";
 import { AnimatedMetricNumber } from "@/components/animated-metric-number";
 import { useAuth } from "@/components/auth-provider";
 import { StatusBadge } from "@/components/status-badge";
+import { TaggerDelivery } from "@/components/tagger-delivery";
 import {
   APIError,
   createPIILabel,
@@ -77,6 +78,16 @@ function formatMinutes(value: number | null | undefined): string {
   return `${formatInteger(value)} min`;
 }
 
+function formatMinutesDecimal(value: number | null | undefined): string {
+  if (value === null || value === undefined || Number.isNaN(value)) return "-";
+  return `${value.toFixed(1)} min`;
+}
+
+function formatSegmentsPerHour(value: number | null | undefined): string {
+  if (value === null || value === undefined || Number.isNaN(value)) return "-";
+  return `${value.toFixed(2)}/hr`;
+}
+
 function formatDateTime(value: string | null | undefined): string {
   if (!value) return "-";
   const parsed = new Date(value);
@@ -103,7 +114,7 @@ function labelDraftFrom(label: PIILabel): LabelDraft {
 }
 
 export default function AdminMetricsPage() {
-  const { accessToken, user } = useAuth();
+  const { accessToken, user, activeOrganizationId } = useAuth();
   const [metrics, setMetrics] = useState<AdminMetricsResponse | null>(null);
   const [labels, setLabels] = useState<PIILabel[]>([]);
   const [labelDrafts, setLabelDrafts] = useState<Record<string, LabelDraft>>({});
@@ -115,11 +126,23 @@ export default function AdminMetricsPage() {
   const [newLabelColor, setNewLabelColor] = useState("#0f766e");
   const [newLabelDescription, setNewLabelDescription] = useState("");
   const [loadingMetrics, setLoadingMetrics] = useState(true);
+  const [metricsError, setMetricsError] = useState<string | null>(null);
+  const [metricsAttempt, setMetricsAttempt] = useState(0);
   const [labelBusy, setLabelBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
 
   const canAdmin = user?.role === "ADMIN";
+
+  useEffect(() => {
+    setMetrics(null);
+    setLabels([]);
+    setLabelDrafts({});
+    setUsers([]);
+    setMessage(null);
+    setError(null);
+    setLoadingMetrics(Boolean(accessToken && canAdmin));
+  }, [activeOrganizationId, accessToken, canAdmin]);
 
   const metricCards = useMemo(() => {
     const overview = metrics?.overview;
@@ -224,6 +247,53 @@ export default function AdminMetricsPage() {
     ];
   }, [metrics]);
 
+  const productivityCards = useMemo(() => {
+    const userMetrics = metrics?.user_metrics ?? [];
+    const trackedActiveMinutes = userMetrics.reduce((total, item) => total + item.tracked_active_minutes, 0);
+    const trackedTaskActiveMinutes = userMetrics.reduce((total, item) => total + item.tracked_task_active_minutes, 0);
+    const trackedIdleMinutes = userMetrics.reduce((total, item) => total + item.tracked_idle_minutes, 0);
+    const completedInPeriod = userMetrics.reduce((total, item) => total + item.completed_tasks_in_period, 0);
+    const completedToday = userMetrics.reduce((total, item) => total + item.completed_tasks_today, 0);
+    const totalTrackedMinutes = trackedActiveMinutes + trackedIdleMinutes;
+    const trackedSubmissions = userMetrics.reduce((total, item) => total + (item.tracked_submissions ?? 0), 0);
+    const submissionActiveSeconds = userMetrics.reduce((total, item) => total + (item.submission_active_seconds ?? 0), 0);
+    const trackingCoverage = completedInPeriod
+      ? `${formatInteger(trackedSubmissions)} of ${formatInteger(completedInPeriod)} submissions tracked`
+      : "No submissions in period";
+    return [
+      {
+        label: "Active Time",
+        value: trackedActiveMinutes,
+        format: formatMinutes,
+        detail: `${formatMinutes(trackedTaskActiveMinutes)} linked to task pages`,
+      },
+      {
+        label: "Idle Time",
+        value: trackedIdleMinutes,
+        format: formatMinutes,
+        detail: totalTrackedMinutes ? `${formatPercentValue((trackedActiveMinutes / totalTrackedMinutes) * 100)} of tracked time active` : "No tracked time yet",
+      },
+      {
+        label: "Submissions",
+        value: completedInPeriod,
+        format: formatInteger,
+        detail: `${formatInteger(completedToday)} completed today`,
+      },
+      {
+        label: "Tracked Min / Submission",
+        value: trackedSubmissions ? submissionActiveSeconds / 60 / trackedSubmissions : null,
+        format: formatMinutesDecimal,
+        detail: trackingCoverage,
+      },
+      {
+        label: "Observed Submission Rate",
+        value: submissionActiveSeconds ? trackedSubmissions * 3600 / submissionActiveSeconds : null,
+        format: formatSegmentsPerHour,
+        detail: "tracked submissions per tracked task hour",
+      },
+    ];
+  }, [metrics]);
+
   useEffect(() => {
     if (!accessToken || !canAdmin) return;
     let cancelled = false;
@@ -247,7 +317,7 @@ export default function AdminMetricsPage() {
     return () => {
       cancelled = true;
     };
-  }, [accessToken, canAdmin]);
+  }, [accessToken, canAdmin, activeOrganizationId]);
 
   useEffect(() => {
     if (!accessToken || !canAdmin) return;
@@ -255,7 +325,8 @@ export default function AdminMetricsPage() {
 
     async function loadMetrics() {
       setLoadingMetrics(true);
-      setError(null);
+      setMetricsError(null);
+      setMetrics(null);
       try {
         const data = await fetchAdminMetrics(accessToken as string, {
           status: appliedFilters.status,
@@ -264,20 +335,24 @@ export default function AdminMetricsPage() {
           language: appliedFilters.language.trim() || null,
           dateFrom: appliedFilters.dateFrom || null,
           dateTo: appliedFilters.dateTo || null,
+          organizationId: activeOrganizationId,
+          signal: controller.signal,
         });
         if (!cancelled) setMetrics(data);
       } catch (err) {
-        if (!cancelled) setError(err instanceof APIError ? err.message : "Failed to load metrics");
+        if (!cancelled) setMetricsError(err instanceof APIError ? err.message : "Failed to load metrics");
       } finally {
         if (!cancelled) setLoadingMetrics(false);
       }
     }
 
+    const controller = new AbortController();
     void loadMetrics();
     return () => {
       cancelled = true;
+      controller.abort();
     };
-  }, [accessToken, appliedFilters, canAdmin]);
+  }, [accessToken, appliedFilters, canAdmin, activeOrganizationId, metricsAttempt]);
 
   async function reloadLabels() {
     if (!accessToken) return;
@@ -362,7 +437,7 @@ export default function AdminMetricsPage() {
             </p>
           </div>
           <div className="rounded-lg border border-[#e5e7eb] bg-white px-3 py-2 text-xs text-[#6b7280]">
-            {metrics ? `Updated ${new Date(metrics.generated_at).toLocaleString()}` : "Loading metrics..."}
+            {loadingMetrics ? "Loading metrics..." : metrics ? `Updated ${new Date(metrics.generated_at).toLocaleString()}` : "Metrics unavailable"}
           </div>
         </div>
       </section>
@@ -370,9 +445,21 @@ export default function AdminMetricsPage() {
       {error ? (
         <div className="rounded-xl border border-[#fecaca] bg-[#fef2f2] px-4 py-3 text-sm text-[#991b1b]">{error}</div>
       ) : null}
+      {metricsError ? (
+        <div role="alert" className="flex items-center justify-between gap-3 rounded-xl border border-[#fecaca] bg-[#fef2f2] px-4 py-3 text-sm text-[#991b1b]">
+          <span>{metricsError}</span>
+          <button type="button" className="oa-btn-secondary px-3 py-1.5" onClick={() => setMetricsAttempt((attempt) => attempt + 1)}>
+            Retry metrics
+          </button>
+        </div>
+      ) : null}
       {message ? (
         <div className="rounded-xl border border-[#bbf7d0] bg-[#f0fdf4] px-4 py-3 text-sm text-[#166534]">{message}</div>
       ) : null}
+
+      {accessToken && (
+        <TaggerDelivery key={activeOrganizationId ?? "default"} token={accessToken} organizationId={activeOrganizationId} />
+      )}
 
       <section className="space-y-3">
         <SectionHeading
@@ -395,14 +482,37 @@ export default function AdminMetricsPage() {
         <BreakdownCard
           title="Task Status Breakdown"
           items={statusBreakdown}
-          emptyMessage="No tasks match these filters."
+          emptyMessage={loadingMetrics ? "Loading task counts..." : metricsError ? "Task counts are unavailable." : "No tasks match these filters."}
           formatValue={formatInteger}
         />
       </section>
 
+      <section className="space-y-3">
+        <SectionHeading
+          eyebrow="Work Time"
+          title="Annotator Time and Efficiency"
+          description="Rates use submissions with recorded task activity. Coverage shows how much of the selected work was observed."
+        />
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-3 xl:grid-cols-5">
+          {productivityCards.map((card) => (
+            <MetricSummaryCard
+              key={card.label}
+              label={card.label}
+              value={card.value}
+              format={card.format}
+              detail={card.detail}
+              loading={loadingMetrics}
+            />
+          ))}
+        </div>
+      </section>
+
       <section className="oa-card p-4">
         <div className="mb-3 flex items-center justify-between gap-2">
-          <h3 className="oa-title text-sm font-semibold">Filters</h3>
+          <div>
+            <h3 className="oa-title text-sm font-semibold">Filters</h3>
+            <p className="text-xs text-[#6b7280]">Dates filter task updates and the submission period in the reporting time zone.</p>
+          </div>
           <button
             type="button"
             onClick={() => setAppliedFilters(filters)}
@@ -831,8 +941,8 @@ export default function AdminMetricsPage() {
 
       <SectionHeading
         eyebrow="People"
-        title="Tagger Activity and Exceptions"
-        description="Review contributor activity next to the tasks that need the most transcript-quality attention."
+        title="Tagger Activity and Transcript Exceptions"
+        description="View recorded starts, edits and status changes across matching tasks. Submissions, reviews and approvals are credited to the recorded contributor."
       />
 
       <section className="oa-card p-4">
@@ -844,11 +954,11 @@ export default function AdminMetricsPage() {
                 <th className="px-3 py-2">User</th>
                 <th className="px-3 py-2">Assigned</th>
                 <th className="px-3 py-2">Touched</th>
-                <th className="px-3 py-2">Completed</th>
-                <th className="px-3 py-2">Reviewed</th>
-                <th className="px-3 py-2">Approved</th>
-                <th className="px-3 py-2">Avg Time</th>
-                <th className="px-3 py-2">Session</th>
+                <th className="px-3 py-2">Done</th>
+                <th className="px-3 py-2">Review</th>
+                <th className="px-3 py-2">Tracked Min / Submission</th>
+                <th className="px-3 py-2">Tracked Time</th>
+                <th className="px-3 py-2">Observed Rate</th>
                 <th className="px-3 py-2">Security</th>
                 <th className="px-3 py-2">Last Active</th>
               </tr>
@@ -863,19 +973,52 @@ export default function AdminMetricsPage() {
                     </div>
                   </td>
                   <td className="px-3 py-2 text-[#4b5563]">
-                    {item.assigned_tasks} total / {item.open_assigned_tasks} open
+                    {item.assigned_tasks} total / {item.open_assigned_tasks} pending
                   </td>
                   <td className="px-3 py-2 text-[#4b5563]">{item.tasks_touched}</td>
-                  <td className="px-3 py-2 text-[#4b5563]">{item.completed_tasks}</td>
-                  <td className="px-3 py-2 text-[#4b5563]">{item.reviewed_tasks}</td>
-                  <td className="px-3 py-2 text-[#4b5563]">{item.approved_tasks}</td>
                   <td className="px-3 py-2 text-[#4b5563]">
-                    <div>{formatMinutes(item.average_completion_minutes)}</div>
-                    <div className="text-xs text-[#6b7280]">{item.completed_turnaround_count} timed</div>
+                    <div>{item.completed_tasks} submitted</div>
+                    <div className="text-xs text-[#6b7280]">
+                      {item.completed_tasks_in_period} in period / {item.completed_tasks_today} today
+                    </div>
                   </td>
                   <td className="px-3 py-2 text-[#4b5563]">
-                    <div>{formatMinutes(item.active_session_minutes)}</div>
-                    <div className="text-xs text-[#6b7280]">Idle {formatMinutes(item.idle_minutes)}</div>
+                    <div>{item.reviewed_tasks} reviewed</div>
+                    <div className="text-xs text-[#6b7280]">{item.approved_tasks} approved</div>
+                  </td>
+                  <td className="px-3 py-2 text-[#4b5563]">
+                    <div>
+                      {item.average_active_minutes_per_segment === null
+                        ? "-"
+                        : formatMinutesDecimal(item.average_active_minutes_per_segment)}
+                    </div>
+                    <div className="text-xs text-[#6b7280]">
+                      Turnaround {formatMinutes(item.average_completion_minutes)}
+                    </div>
+                  </td>
+                  <td className="px-3 py-2 text-[#4b5563]">
+                    <div>{formatMinutes(item.tracked_active_minutes)} active</div>
+                    <div className="text-xs text-[#6b7280]">
+                      {formatMinutes(item.tracked_task_active_minutes)} task / {formatMinutes(item.tracked_idle_minutes)} idle
+                    </div>
+                    <div className="text-xs text-[#6b7280]">
+                      Active share {item.focus_rate === null ? "-" : formatPercentValue(item.focus_rate * 100)}
+                    </div>
+                  </td>
+                  <td className="px-3 py-2 text-[#4b5563]">
+                    <div>
+                      {item.efficiency_segments_per_active_hour === null
+                        ? "-"
+                        : formatSegmentsPerHour(item.efficiency_segments_per_active_hour)}
+                    </div>
+                    {item.tracked_submissions !== undefined && (
+                      <div className="text-xs text-[#6b7280]">
+                        {item.tracked_submissions}/{item.completed_tasks_in_period} submissions tracked
+                      </div>
+                    )}
+                    <div className="text-xs text-[#6b7280]">
+                      Session {formatMinutes(item.active_session_minutes)} / last seen {formatMinutes(item.idle_minutes)} ago
+                    </div>
                   </td>
                   <td className="px-3 py-2 text-[#4b5563]">
                     <div>{item.security_events} events</div>
@@ -898,16 +1041,17 @@ export default function AdminMetricsPage() {
         </div>
       </section>
 
-      <section className="grid grid-cols-1 items-start gap-4 xl:grid-cols-2">
-        <div className="oa-card p-4">
+      <section className="grid min-w-0 grid-cols-1 items-start gap-4 xl:grid-cols-2">
+        <div className="oa-card min-w-0 p-4">
           <h3 className="oa-title mb-3 text-sm font-semibold">Tagger Metrics</h3>
+          <p className="mb-2 text-xs text-[#6b7280]">PII shows current spans on tasks last edited by each person.</p>
           <div className="overflow-auto">
             <table className="min-w-full text-left text-sm">
               <thead className="text-xs uppercase tracking-[0.08em] text-[#6b7280]">
                 <tr>
                   <th className="px-3 py-2">Tagger</th>
                   <th className="px-3 py-2">Touched</th>
-                  <th className="px-3 py-2">Completed</th>
+                  <th className="px-3 py-2">Submitted</th>
                   <th className="px-3 py-2">Reviewed</th>
                   <th className="px-3 py-2">Approved</th>
                   <th className="px-3 py-2">PII</th>
@@ -953,14 +1097,15 @@ export default function AdminMetricsPage() {
           </div>
         </div>
 
-        <div className="oa-card p-4">
-          <h3 className="oa-title mb-3 text-sm font-semibold">Highest WER Tasks</h3>
+        <div className="oa-card min-w-0 p-4">
+          <h3 className="oa-title mb-2 text-sm font-semibold">Highest WER Tasks</h3>
+          <p className="mb-3 text-xs text-[#6b7280]">Source transcript errors can exceed 100% when the source adds words.</p>
           <div className="space-y-2">
             {(metrics?.worst_tasks ?? []).slice(0, 8).map((task) => (
               <div key={task.task_id} className="rounded-lg border border-[#e5e7eb] bg-white p-3">
                 <div className="flex items-start justify-between gap-3">
-                  <div>
-                    <Link href={`/tasks/${task.task_id}`} className="text-sm font-semibold text-[#2563eb] hover:underline">
+                  <div className="min-w-0">
+                    <Link href={`/tasks/${task.task_id}`} className="[overflow-wrap:anywhere] text-sm font-semibold text-[#2563eb] hover:underline">
                       {task.external_id}
                     </Link>
                     <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-[#6b7280]">
@@ -969,7 +1114,7 @@ export default function AdminMetricsPage() {
                       <span>{task.last_tagger_name ?? "No tagger recorded"}</span>
                     </div>
                   </div>
-                  <div className="text-right">
+                  <div className="shrink-0 text-right">
                     <div className="text-xs text-[#6b7280]">Max WER</div>
                     <div className="text-lg font-semibold text-[#111827]">
                       <AnimatedMetricNumber value={percentValue(task.max_wer)} format={formatPercentValue} />

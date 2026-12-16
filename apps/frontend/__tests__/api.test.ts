@@ -1,27 +1,237 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   APIError,
   acknowledgeConfidentiality,
+  bulkAutoBalanceTasks,
+  bulkCallSplitTasks,
   bulkUpdateTaskDueDates,
   bulkUpdateTaskStatuses,
+  changeOwnPassword,
   detectTaskPII,
   downloadTaskExport,
   fetchAdminMetrics,
   fetchCurrentUser,
+  fetchPeopleActivity,
   fetchSecurityAuditEvents,
   logClientSecurityEvent,
   maskTaskPIIAudio,
   fetchTasks,
   fetchUsers,
+  exportPeopleActivity,
   login,
+  recordActivityHeartbeat,
   resetUserPassword,
   startTask,
   updateUser,
 } from "@/lib/api";
-import { readSession, writeSession } from "@/lib/session";
+import { clearSession, readSession, writeSession } from "@/lib/session";
+
+const refreshUser = { id: "refresh-user", email: "refresh@test.com", full_name: "Annotator", role: "ANNOTATOR" as const };
+const refreshedSession = { access_token: "renewed-access", refresh_token: "renewed-refresh", token_type: "bearer", user: refreshUser };
+
+function deferredResponse() {
+  let resolve!: (response: Response) => void;
+  const promise = new Promise<Response>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+describe("activity heartbeat delivery", () => {
+  const payload = {
+    task_id: "first",
+    active_seconds: 8,
+    idle_seconds: 0,
+    event_count: 2,
+    started_at: "2026-12-12T04:00:00Z",
+    ended_at: "2026-12-12T04:00:08Z",
+  };
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("retries a transient failure once with the original organization and interval", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response("busy", { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ recorded: true }));
+    const request = recordActivityHeartbeat("token", payload, "original-org");
+    await vi.advanceTimersByTimeAsync(1000);
+    await expect(request).resolves.toEqual({ recorded: true });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    for (const [, init] of fetchMock.mock.calls) {
+      expect(init?.keepalive).toBe(true);
+      expect(init?.body).toEqual(JSON.stringify(payload));
+      expect(new Headers(init?.headers).get("X-Organization-ID")).toBe("original-org");
+    }
+  });
+
+  it("does not retry an authorization failure", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("denied", { status: 403 }));
+    await expect(recordActivityHeartbeat("token", payload, "org")).rejects.toMatchObject({ status: 403 });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("shared session refresh", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    localStorage.clear();
+  });
+
+  it("shares refresh across JSON and download requests, including a late 401", async () => {
+    writeSession("expired-access", "refresh-secret", refreshUser);
+    const refresh = deferredResponse();
+    const late = deferredResponse();
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      const path = new URL(String(url)).pathname;
+      if (path.endsWith("/auth/refresh")) return refresh.promise;
+      if (new Headers(init?.headers).get("Authorization") === "Bearer expired-access") {
+        if (path.endsWith("/auth/me")) return late.promise;
+        return new Response("expired", { status: 401 });
+      }
+      return new Response(JSON.stringify({ total: 0 }));
+    });
+    const queue = fetchTasks("expired-access", { page: 1 });
+    const download = downloadTaskExport("expired-access", { format: "csv" });
+    const user = fetchCurrentUser("expired-access");
+    await vi.waitFor(() => expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/auth/refresh"))).toBe(true));
+    refresh.resolve(new Response(JSON.stringify(refreshedSession)));
+    await Promise.all([queue, download]);
+    late.resolve(new Response("expired", { status: 401 }));
+    await user;
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/auth/refresh"))).toHaveLength(1);
+    expect(readSession().accessToken).toBe("renewed-access");
+  });
+
+  it.each(["logout", "new login", "failed old refresh"])("does not revive or overwrite a session after %s", async (action) => {
+    writeSession(`expired-${action}`, "refresh-secret", refreshUser);
+    const refresh = deferredResponse();
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response("expired", { status: 401 }))
+      .mockImplementationOnce(() => refresh.promise);
+    const request = fetchCurrentUser(`expired-${action}`);
+    const rejected = expect(request).rejects.toMatchObject({ status: 401 });
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    if (action === "logout") clearSession();
+    else writeSession("other-access", "other-refresh", { ...refreshUser, id: "other-user" });
+    refresh.resolve(action === "failed old refresh"
+      ? new Response("invalid refresh", { status: 401 })
+      : new Response(JSON.stringify(refreshedSession)));
+    await rejected;
+    expect(readSession().accessToken).toBe(action === "logout" ? null : "other-access");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("preserves login on a temporary refresh failure and allows another attempt", async () => {
+    writeSession("busy-access", "refresh-secret", refreshUser);
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response("expired", { status: 401 }))
+      .mockResolvedValueOnce(new Response("busy", { status: 503 }))
+      .mockResolvedValueOnce(new Response("expired", { status: 401 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(refreshedSession)))
+      .mockResolvedValueOnce(new Response(JSON.stringify(refreshUser)));
+    await expect(fetchCurrentUser("busy-access")).rejects.toMatchObject({ status: 503 });
+    expect(readSession().accessToken).toBe("busy-access");
+    await expect(fetchCurrentUser("busy-access")).resolves.toMatchObject({ id: refreshUser.id });
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+  });
+
+  it("bounds a stalled refresh and releases it for a later retry", async () => {
+    vi.useFakeTimers();
+    writeSession("stalled-access", "refresh-secret", refreshUser);
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response("expired", { status: 401 }))
+      .mockImplementationOnce(() => new Promise(() => {}));
+    const request = fetchCurrentUser("stalled-access");
+    const rejected = expect(request).rejects.toMatchObject({ status: 504 });
+    await vi.advanceTimersByTimeAsync(10_000);
+    await rejected;
+    expect(readSession().accessToken).toBe("stalled-access");
+    expect(vi.getTimerCount()).toBe(0);
+    fetchMock.mockResolvedValueOnce(new Response("expired", { status: 401 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(refreshedSession)))
+      .mockResolvedValueOnce(new Response(JSON.stringify(refreshUser)));
+    await expect(fetchCurrentUser("stalled-access")).resolves.toMatchObject({ id: refreshUser.id });
+  });
+});
 
 describe("API client error handling", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    localStorage.clear();
+  });
+
+  it("times out a stalled queue request without retrying it", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation((_url, init) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+      })
+    );
+    const result = fetchTasks("test-token", { page: 1 });
+    const rejected = expect(result).rejects.toMatchObject({ status: 504, message: expect.stringContaining("timed out") });
+    await vi.advanceTimersByTimeAsync(30_000);
+    await rejected;
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("cancels an obsolete queue request and clears its timeout", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation((_url, init) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+      })
+    );
+    const controller = new AbortController();
+    const result = fetchTasks("test-token", { page: 1, signal: controller.signal });
+    const rejected = expect(result).rejects.toMatchObject({ name: "AbortError" });
+    controller.abort();
+    await rejected;
+    expect(vi.getTimerCount()).toBe(0);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("times out a stalled metrics request even when fetch ignores cancellation", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise(() => {}));
+    const result = fetchAdminMetrics("test-token", { organizationId: "org-1" });
+    const rejected = expect(result).rejects.toMatchObject({ status: 504, message: expect.stringContaining("metrics timed out") });
+    await vi.advanceTimersByTimeAsync(30_000);
+    await rejected;
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("cancels obsolete metrics requests without retrying or leaving timers", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise(() => {}));
+    const controller = new AbortController();
+    const result = fetchAdminMetrics("test-token", { signal: controller.signal });
+    const rejected = expect(result).rejects.toMatchObject({ name: "AbortError" });
+    controller.abort();
+    await rejected;
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("enforces the queue deadline even if session refresh stalls", async () => {
+    vi.useFakeTimers();
+    writeSession("old-access", "old-refresh", {
+      id: "user-1", email: "annotator@test.com", full_name: "Annotator", role: "ANNOTATOR",
+    });
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify({ detail: "expired" }), { status: 401 }))
+      .mockImplementationOnce(() => new Promise(() => {}));
+    const result = fetchTasks("old-access", { page: 1 });
+    const rejected = expect(result).rejects.toMatchObject({ status: 504 });
+    await vi.advanceTimersByTimeAsync(30_000);
+    await rejected;
+  });
+
   it("wraps non-JSON error responses in APIError", async () => {
     const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
       new Response("upstream unavailable", {
@@ -33,7 +243,7 @@ describe("API client error handling", () => {
     await expect(login("admin@test.com", "password")).rejects.toMatchObject({
       name: "APIError",
       status: 502,
-      message: "Bad Gateway",
+      message: "upstream unavailable",
     });
 
     fetchMock.mockRestore();
@@ -86,6 +296,36 @@ describe("API client error handling", () => {
       .mockResolvedValueOnce(new Response(JSON.stringify({ updated: [], errors: [] }), { status: 200 }))
       .mockResolvedValueOnce(new Response(JSON.stringify({ updated: [], errors: [] }), { status: 200 }))
       .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            matched_count: 10,
+            updated_count: 10,
+            skipped_count: 0,
+            assignee_count: 2,
+            protected_call_count: 0,
+            protected_task_count: 0,
+          }),
+          { status: 200 }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            matched_count: 20,
+            matched_call_count: 10,
+            updated_count: 20,
+            skipped_count: 0,
+            assignee_count: 2,
+            calls_per_assignee: 5,
+            call_id_column: "call_id",
+            protected_call_count: 0,
+            protected_task_count: 0,
+            assignments: [],
+          }),
+          { status: 200 }
+        )
+      )
+      .mockResolvedValueOnce(
         new Response("task_id\n", {
           status: 200,
           headers: { "Content-Disposition": 'attachment; filename="selected.csv"' },
@@ -112,10 +352,38 @@ describe("API client error handling", () => {
       updates: [{ task_id: "task-1", version: 5 }],
     });
 
+    await bulkAutoBalanceTasks("admin-token", {
+      filters: { status: "Not Started", assignee_id: "unassigned" },
+      assignee_ids: ["user-1", "user-2"],
+      max_tasks: 50000,
+    });
+    expect(new URL(String(fetchMock.mock.calls[2]?.[0])).pathname).toBe("/api/v1/tasks/bulk-auto-balance");
+    expect(JSON.parse(String(fetchMock.mock.calls[2]?.[1]?.body))).toEqual({
+      filters: { status: "Not Started", assignee_id: "unassigned" },
+      assignee_ids: ["user-1", "user-2"],
+      max_tasks: 50000,
+    });
+
+    await bulkCallSplitTasks("admin-token", {
+      filters: { status: "Not Started", assignee_id: "unassigned" },
+      assignee_ids: ["user-1", "user-2"],
+      calls_per_assignee: 5,
+      call_id_column: "call_id",
+      max_tasks: 50000,
+    });
+    expect(new URL(String(fetchMock.mock.calls[3]?.[0])).pathname).toBe("/api/v1/tasks/bulk-call-split");
+    expect(JSON.parse(String(fetchMock.mock.calls[3]?.[1]?.body))).toEqual({
+      filters: { status: "Not Started", assignee_id: "unassigned" },
+      assignee_ids: ["user-1", "user-2"],
+      calls_per_assignee: 5,
+      call_id_column: "call_id",
+      max_tasks: 50000,
+    });
+
     await expect(
       downloadTaskExport("admin-token", { format: "csv", taskIds: ["task-1", "task-2"] })
     ).resolves.toMatchObject({ filename: "selected.csv" });
-    const exportUrl = new URL(String(fetchMock.mock.calls[2]?.[0]));
+    const exportUrl = new URL(String(fetchMock.mock.calls[4]?.[0]));
     expect(exportUrl.pathname).toBe("/api/v1/exports/tasks");
     expect(exportUrl.searchParams.getAll("task_ids")).toEqual(["task-1", "task-2"]);
 
@@ -193,9 +461,11 @@ describe("API client error handling", () => {
       language: "en",
       dateFrom: "2026-04-01",
       dateTo: "2026-04-24",
+      organizationId: "org-iris2",
     });
 
     const url = new URL(String(fetchMock.mock.calls[0]?.[0]));
+    const headers = new Headers(fetchMock.mock.calls[0]?.[1]?.headers);
     expect(url.pathname).toBe("/api/v1/metrics/admin");
     expect(url.searchParams.get("status")).toBe("Approved");
     expect(url.searchParams.get("assignee_id")).toBe("unassigned");
@@ -203,6 +473,106 @@ describe("API client error handling", () => {
     expect(url.searchParams.get("language")).toBe("en");
     expect(url.searchParams.get("date_from")).toBe("2026-04-01");
     expect(url.searchParams.get("date_to")).toBe("2026-04-24");
+    expect(headers.get("X-Organization-ID")).toBe("org-iris2");
+
+    fetchMock.mockRestore();
+  });
+
+  it("loads and exports people activity without an organization header", async () => {
+    writeSession("admin-token", "refresh-token", {
+      id: "admin-1",
+      email: "admin@test.com",
+      full_name: "Admin",
+      role: "ADMIN",
+      default_organization_id: "org-1",
+      organizations: [
+        {
+          id: "org-1",
+          name: "Organization One",
+          slug: "organization-one",
+          is_active: true,
+          settings: {
+            metadata_enabled: false,
+            pii_enabled: false,
+            transcript_redaction_enabled: false,
+            audio_masking_enabled: false,
+            hiring_enabled: false,
+            instructions: null,
+          },
+        },
+      ],
+    });
+    const report = {
+      generated_at: "2026-08-11T12:00:00Z",
+      date_from: "2026-08-05",
+      date_to: "2026-08-11",
+      overall: {},
+      daily: [],
+      items: [],
+    };
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify(report), { status: 200 }))
+      .mockResolvedValueOnce(
+        new Response("user_email,active_seconds\n", {
+          status: 200,
+          headers: { "Content-Disposition": 'attachment; filename="people.csv"' },
+        })
+      );
+
+    await fetchPeopleActivity("admin-token", {
+      userIds: ["user-1", "user-2"],
+      dateFrom: "2026-08-05",
+      dateTo: "2026-08-11",
+    });
+    await expect(
+      exportPeopleActivity("admin-token", {
+        userIds: ["user-1", "user-2"],
+        dateFrom: "2026-08-05",
+        dateTo: "2026-08-11",
+      })
+    ).resolves.toMatchObject({ filename: "people.csv" });
+
+    for (const call of fetchMock.mock.calls) {
+      const url = new URL(String(call[0]));
+      const headers = new Headers(call[1]?.headers);
+      expect(url.searchParams.getAll("user_id")).toEqual(["user-1", "user-2"]);
+      expect(url.searchParams.get("date_from")).toBe("2026-08-05");
+      expect(url.searchParams.get("date_to")).toBe("2026-08-11");
+      expect(headers.has("X-Organization-ID")).toBe(false);
+    }
+    expect(new URL(String(fetchMock.mock.calls[0]?.[0])).pathname).toBe(
+      "/api/v1/metrics/people-activity"
+    );
+    expect(new URL(String(fetchMock.mock.calls[1]?.[0])).pathname).toBe(
+      "/api/v1/metrics/people-activity/export"
+    );
+
+    fetchMock.mockRestore();
+  });
+
+  it("omits people activity user filters for an empty user selection", async () => {
+    const report = {
+      generated_at: "2026-08-11T12:00:00Z",
+      date_from: "2026-08-05",
+      date_to: "2026-08-11",
+      overall: {},
+      daily: [],
+      items: [],
+    };
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify(report), { status: 200 }))
+      .mockResolvedValueOnce(new Response("user_email,active_seconds\n", { status: 200 }));
+
+    await fetchPeopleActivity("admin-token", { userIds: [] });
+    await exportPeopleActivity("admin-token", { userIds: [] });
+
+    for (const call of fetchMock.mock.calls) {
+      const url = new URL(String(call[0]));
+      expect(url.searchParams.has("user_id")).toBe(false);
+      expect(url.searchParams.getAll("user_id")).toEqual([]);
+    }
 
     fetchMock.mockRestore();
   });
@@ -220,6 +590,10 @@ describe("API client error handling", () => {
       open_assigned_task_count: 0,
       completed_task_count: 0,
       approved_task_count: 0,
+      assigned_duration_seconds: 0,
+      open_assigned_duration_seconds: 0,
+      completed_duration_seconds: 0,
+      approved_duration_seconds: 0,
       assignment_load: "none",
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
@@ -297,6 +671,27 @@ describe("API client error handling", () => {
     expect(fetchMock.mock.calls[0]?.[1]?.method).toBe("POST");
     expect((fetchMock.mock.calls[0]?.[1]?.headers as Headers).get("Authorization")).toBe(
       "Bearer access-token"
+    );
+    fetchMock.mockRestore();
+  });
+
+  it("changes the signed-in user's password through the auth endpoint", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(JSON.stringify({ message: "Password changed. Sign in with your new password." }), { status: 200 })
+    );
+
+    await expect(
+      changeOwnPassword("access-token", {
+        current_password: "OldPass@123",
+        new_password: "NewPass@123",
+      })
+    ).resolves.toEqual({ message: "Password changed. Sign in with your new password." });
+
+    expect(fetchMock.mock.calls[0]?.[0]).toContain("/api/v1/auth/change-password");
+    expect(fetchMock.mock.calls[0]?.[1]?.method).toBe("POST");
+    expect((fetchMock.mock.calls[0]?.[1]?.headers as Headers).get("Authorization")).toBe("Bearer access-token");
+    expect(fetchMock.mock.calls[0]?.[1]?.body).toBe(
+      JSON.stringify({ current_password: "OldPass@123", new_password: "NewPass@123" })
     );
     fetchMock.mockRestore();
   });

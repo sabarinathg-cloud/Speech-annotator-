@@ -1,0 +1,13 @@
+{
+  "dataset_rows": 12000,
+  "alignment_words_per_row": 500,
+  "transport": "local HTTP against PostgreSQL",
+  "requests": 320,
+  "concurrency": 64,
+  "successful_responses": 320,
+  "seconds": 1.505,
+  "requests_per_second": 212.64,
+  "p50_ms": 286.22,
+  "p95_ms": 310.42,
+  "max_ms": 350.3
+}

@@ -80,12 +80,38 @@ class HiringFolderImportRequest(BaseModel):
     recursive: bool = False
 
 
+class HiringAudioBucketListRequest(BaseModel):
+    root_path: str = Field(min_length=1)
+    recursive: bool = False
+
+
+class HiringAudioBucketResponse(BaseModel):
+    name: str
+    path: str
+    wav_count: int
+
+
+class HiringAudioBucketListResponse(BaseModel):
+    root_path: str
+    buckets: list[HiringAudioBucketResponse]
+
+
 class HiringAssignmentCreateRequest(BaseModel):
     candidate_ids: list[str] = Field(min_length=1, max_length=200)
 
 
 class HiringAssignmentAccessUpdateRequest(BaseModel):
     access_revoked: bool
+
+
+class HiringAssessmentDeleteResponse(BaseModel):
+    deleted_assessment_id: str
+    deleted_items: int
+    deleted_assignments: int
+
+
+class HiringAssignmentDeleteResponse(BaseModel):
+    deleted_assignment_id: str
 
 
 class HiringSubmissionUpdateRequest(BaseModel):
@@ -124,6 +150,18 @@ class HiringAssessmentItemReferenceUpdateRequest(BaseModel):
     reference_transcript: str | None = None
     reference_pii_entries: list[HiringPIIEntry] = Field(default_factory=list)
     reference_metadata: dict[str, Any] | None = None
+
+
+class HiringDeepgramReferenceRequest(BaseModel):
+    overwrite_existing: bool = False
+
+
+class HiringDeepgramReferenceResult(BaseModel):
+    assessment_id: str
+    processed_items: int
+    transcribed_items: int
+    skipped_items: int
+    errors: list[str] = Field(default_factory=list)
 
 
 class HiringImportResponse(BaseModel):
@@ -317,6 +355,9 @@ class HiringRankingItem(BaseModel):
     submitted_at: datetime | None
     evaluated_at: datetime | None
     total_score: float | None
+    average_word_error_rate: float | None = None
+    transcript_accuracy_percent: float | None = None
+    reference_item_count: int = 0
     progress_percent: float
     validated_count: int
     rejected_count: int

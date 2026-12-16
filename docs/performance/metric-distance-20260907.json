@@ -1,0 +1,41 @@
+{
+  "method": "Three repetitions per synthetic case, median wall time, isolated edit-distance function. Baseline Git HEAD 27434a3. Not endpoint latency or production capacity.",
+  "results": [
+    {
+      "case": "identical_characters",
+      "reference_length": 1488,
+      "hypothesis_length": 1488,
+      "before_median_ms": 266.7415,
+      "before_distance": 0,
+      "after_median_ms": 0.0555,
+      "after_distance": 0
+    },
+    {
+      "case": "local_character_correction",
+      "reference_length": 1492,
+      "hypothesis_length": 1493,
+      "before_median_ms": 266.5143,
+      "before_distance": 4,
+      "after_median_ms": 0.0767,
+      "after_distance": 4
+    },
+    {
+      "case": "local_word_correction",
+      "reference_length": 205,
+      "hypothesis_length": 205,
+      "before_median_ms": 4.0273,
+      "before_distance": 1,
+      "after_median_ms": 0.0114,
+      "after_distance": 1
+    },
+    {
+      "case": "different_characters",
+      "reference_length": 500,
+      "hypothesis_length": 500,
+      "before_median_ms": 29.0285,
+      "before_distance": 500,
+      "after_median_ms": 28.925,
+      "after_distance": 500
+    }
+  ]
+}

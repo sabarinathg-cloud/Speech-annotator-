@@ -4,7 +4,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_serializer, model_validator
 
-from app.models.enums import TaskStatusEnum
+from app.models.enums import TaskStatusEnum, TaskWorkflowTypeEnum
 
 AudioMaskMode = Literal["silence", "beep"]
 
@@ -23,7 +23,9 @@ class TaskListItemResponse(BaseModel):
 
     id: str
     external_id: str
+    workflow_type: TaskWorkflowTypeEnum = TaskWorkflowTypeEnum.TRANSCRIPT_CORRECTION
     file_location: str
+    comparison_audio_location: str | None = None
     status: TaskStatusEnum
     assignee_id: str | None
     assignee_name: str | None
@@ -36,7 +38,12 @@ class TaskListItemResponse(BaseModel):
     due_date: date | None
     language: str | None
     speaker_role: str | None
+    duration_seconds: Decimal | None = None
     version: int
+
+    @field_serializer("duration_seconds")
+    def serialize_duration_seconds(self, value: Decimal | None) -> float | None:
+        return float(value) if value is not None else None
 
 
 class TaskListResponse(BaseModel):
@@ -101,8 +108,15 @@ class TaskDetailResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: str
+    upload_job_id: str | None = None
     external_id: str
+    workflow_type: TaskWorkflowTypeEnum = TaskWorkflowTypeEnum.TRANSCRIPT_CORRECTION
     file_location: str
+    can_review_recording: bool = False
+    comparison_audio_location: str | None = None
+    questionnaire_id: str | None = None
+    questionnaire_snapshot: dict[str, Any] = Field(default_factory=dict)
+    questionnaire_answers: dict[str, Any] = Field(default_factory=dict)
     final_transcript: str | None
     notes: str | None
     status: TaskStatusEnum
@@ -185,9 +199,21 @@ class UpdatePIIAnnotationsRequest(BaseModel):
     pii_annotations: list[PIIAnnotation]
 
 
+class UpdateQuestionnaireAnswersRequest(BaseModel):
+    version: int = Field(ge=1)
+    questionnaire_answers: dict[str, Any] = Field(default_factory=dict)
+    status: TaskStatusEnum | None = None
+    comment: str | None = None
+
+
 class UpdateAssigneeRequest(BaseModel):
     version: int = Field(ge=1)
     assignee_id: str | None = None
+
+
+class CreateAssignmentCopyRequest(BaseModel):
+    version: int = Field(ge=1)
+    assignee_id: str = Field(min_length=1)
 
 
 class DetectPIIRequest(BaseModel):
@@ -237,6 +263,81 @@ class BulkAssigneeUpdated(BaseModel):
 
 class BulkAssigneeResponse(BaseModel):
     updated: list[BulkAssigneeUpdated]
+    errors: list[BulkAssigneeError]
+
+
+class BulkTaskFilter(BaseModel):
+    status: TaskStatusEnum | None = None
+    search: str | None = Field(default=None, max_length=255)
+    assignee_id: str | None = None
+    job_id: str | None = None
+    language: str | None = Field(default=None, max_length=100)
+    date_from: date | None = None
+    date_to: date | None = None
+
+
+class BulkAutoBalanceRequest(BaseModel):
+    filters: BulkTaskFilter = Field(default_factory=BulkTaskFilter)
+    assignee_ids: list[str] = Field(min_length=1, max_length=100)
+    max_tasks: int = Field(default=50000, ge=1, le=50000)
+
+
+class BulkAutoBalanceResponse(BaseModel):
+    matched_count: int
+    updated_count: int
+    skipped_count: int
+    assignee_count: int
+    protected_call_count: int = 0
+    protected_task_count: int = 0
+
+
+class BulkCallSplitRequest(BaseModel):
+    filters: BulkTaskFilter = Field(default_factory=BulkTaskFilter)
+    assignee_ids: list[str] = Field(min_length=1, max_length=100)
+    split_strategy: Literal["calls_per_assignee", "duration_balance"] = "calls_per_assignee"
+    calls_per_assignee: int = Field(default=100, ge=1, le=10000)
+    call_id_column: str = Field(default="call_id", min_length=1, max_length=255)
+    max_tasks: int = Field(default=50000, ge=1, le=50000)
+
+
+class BulkCallSplitAssignment(BaseModel):
+    assignee_id: str
+    assignee_name: str
+    assignee_email: str
+    call_count: int
+    task_count: int
+    duration_seconds: float = 0
+
+
+class BulkCallSplitResponse(BaseModel):
+    matched_count: int
+    matched_call_count: int
+    updated_count: int
+    skipped_count: int
+    assignee_count: int
+    calls_per_assignee: int
+    call_id_column: str
+    split_strategy: Literal["calls_per_assignee", "duration_balance"] = "calls_per_assignee"
+    assigned_call_count: int = 0
+    protected_call_count: int = 0
+    protected_task_count: int = 0
+    missing_duration_task_count: int = 0
+    estimated_duration_task_count: int = 0
+    assignments: list[BulkCallSplitAssignment]
+
+
+class BulkAssignmentCopyItem(BaseModel):
+    task_id: str
+    version: int = Field(ge=1)
+    assignee_id: str = Field(min_length=1)
+
+
+class BulkAssignmentCopyRequest(BaseModel):
+    assignments: list[BulkAssignmentCopyItem] = Field(min_length=1, max_length=200)
+
+
+class BulkAssignmentCopyResponse(BaseModel):
+    created: list[BulkAssigneeUpdated]
     errors: list[BulkAssigneeError]
 
 
@@ -303,6 +404,49 @@ class TaskNextResponse(BaseModel):
 class AudioURLResponse(BaseModel):
     url: str
     expires_in_seconds: int
+
+
+class TaskAudioGroupChunkResponse(BaseModel):
+    task_id: str
+    external_id: str
+    file_location: str
+    filename: str
+    chunk_index: int | None = None
+    position: int
+    status: TaskStatusEnum
+    final_transcript: str | None = None
+    has_transcript: bool
+    duration_seconds: float | None = None
+    seed_transcript: str | None = None
+    seed_source_key: str | None = None
+    seed_source_label: str | None = None
+
+
+class TaskAudioGroupResponse(BaseModel):
+    group_key: str | None = None
+    group_label: str | None = None
+    current_position: int
+    current_chunk_index: int | None = None
+    chunk_count: int
+    completed_transcript_count: int
+    missing_transcript_count: int
+    assembled_transcript: str
+    full_transcript_text: str
+    full_transcript_source: Literal["saved_review", "segment_asr_seed"]
+    full_transcript_review_version: int | None = None
+    full_transcript_review_updated_at: datetime | None = None
+    full_transcript_seed_missing_count: int
+    full_transcript_seed_source_counts: dict[str, int] = Field(default_factory=dict)
+    full_audio_url: str | None = None
+    expires_in_seconds: int | None = None
+    full_audio_available: bool
+    message: str | None = None
+    chunks: list[TaskAudioGroupChunkResponse]
+
+
+class UpdateAudioGroupTranscriptRequest(BaseModel):
+    transcript: str = ""
+    review_version: int | None = Field(default=None, ge=1)
 
 
 class TaskAudioAlignmentResponse(BaseModel):

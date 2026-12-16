@@ -1,11 +1,24 @@
 "use client";
 
-import type { AudioAlignmentWord, AudioMaskInterval, AudioMaskMode, PIIAnnotation, TaskDetail, TaskStatus } from "@outcomes/shared-types";
+import type {
+  AudioAlignmentWord,
+  AudioMaskInterval,
+  AudioMaskMode,
+  PIIAnnotation,
+  QuestionnaireAnswers,
+  QuestionnaireAnswerValue,
+  QuestionnaireQuestion,
+  TaskAudioGroup,
+  TaskDetail,
+  TaskStatus,
+} from "@outcomes/shared-types";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
-import type { KeyboardEvent as ReactKeyboardEvent } from "react";
+import type { KeyboardEvent as ReactKeyboardEvent, RefObject } from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { useAuth } from "@/components/auth-provider";
+import { TaskProgressPanel } from "@/components/task-progress-panel";
+import { rememberTaskSubmission } from "@/lib/task-submission-receipt";
 import {
   AnnotatorGuidedTour,
   type AnnotatorGuidedTourActionStatus,
@@ -24,12 +37,16 @@ import { validateAnnotationText } from "@/lib/text-validation";
 import {
   APIError,
   detectTaskPII,
+  fetchComparisonAudioURL,
   fetchAudioURL,
   fetchPIILabels,
   fetchTask,
+  fetchTaskAudioGroup,
   generateTaskAlignment,
   maskTaskPIIAudio,
+  patchQuestionnaireAnswers,
   patchTaskCombined,
+  saveTaskAudioGroupFullTranscript,
   startTask,
 } from "@/lib/api";
 import { detectPIIAnnotations, sanitizePIIAnnotations } from "@/lib/pii";
@@ -368,6 +385,65 @@ function formatDurationLabel(durationSeconds: string | null | undefined): string
   return `${minutes}m ${remainder}s`;
 }
 
+function normalizeComparisonWords(text: string): string[] {
+  return text.toLowerCase().match(/[a-z0-9]+(?:'[a-z0-9]+)?/g) ?? [];
+}
+
+function countWords(words: string[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  words.forEach((word) => counts.set(word, (counts.get(word) ?? 0) + 1));
+  return counts;
+}
+
+function diffWordCounts(expectedText: string, actualText: string): {
+  similarityPercent: number | null;
+  missingWords: string[];
+  extraWords: string[];
+  referenceWordCount: number;
+  actualWordCount: number;
+} {
+  const expectedWords = normalizeComparisonWords(expectedText);
+  const actualWords = normalizeComparisonWords(actualText);
+  if (expectedWords.length === 0 && actualWords.length === 0) {
+    return {
+      similarityPercent: null,
+      missingWords: [],
+      extraWords: [],
+      referenceWordCount: 0,
+      actualWordCount: 0,
+    };
+  }
+
+  const expectedCounts = countWords(expectedWords);
+  const actualCounts = countWords(actualWords);
+  const missingWords: string[] = [];
+  const extraWords: string[] = [];
+  let matched = 0;
+
+  expectedCounts.forEach((expectedCount, word) => {
+    const actualCount = actualCounts.get(word) ?? 0;
+    matched += Math.min(expectedCount, actualCount);
+    for (let index = 0; index < Math.max(0, expectedCount - actualCount); index += 1) {
+      missingWords.push(word);
+    }
+  });
+
+  actualCounts.forEach((actualCount, word) => {
+    const expectedCount = expectedCounts.get(word) ?? 0;
+    for (let index = 0; index < Math.max(0, actualCount - expectedCount); index += 1) {
+      extraWords.push(word);
+    }
+  });
+
+  return {
+    similarityPercent: Math.round((matched / Math.max(expectedWords.length, actualWords.length, 1)) * 100),
+    missingWords,
+    extraWords,
+    referenceWordCount: expectedWords.length,
+    actualWordCount: actualWords.length,
+  };
+}
+
 function formatTimestampSeconds(seconds: number | null | undefined): string {
   if (typeof seconds !== "number" || !Number.isFinite(seconds)) {
     return "--";
@@ -473,7 +549,8 @@ function parseLocalDraft(rawValue: string | null): LocalTaskDraft | null {
 }
 
 export default function TaskWorkspacePage() {
-  const { accessToken, user } = useAuth();
+  const { accessToken, user, activeOrganization } = useAuth();
+  const activeOrganizationId = activeOrganization?.id ?? null;
   const params = useParams<{ taskId: string }>();
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -482,6 +559,17 @@ export default function TaskWorkspacePage() {
   const requestedTour = searchParams.get("tour") === "1";
   const [task, setTask] = useState<TaskDetail | null>(null);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
+  const [audioGroup, setAudioGroup] = useState<TaskAudioGroup | null>(null);
+  const [fullAudioUrl, setFullAudioUrl] = useState<string | null>(null);
+  const [fullReviewTranscript, setFullReviewTranscript] = useState("");
+  const [fullReviewOriginalTranscript, setFullReviewOriginalTranscript] = useState("");
+  const [fullReviewVersion, setFullReviewVersion] = useState<number | null>(null);
+  const [fullReviewSaveState, setFullReviewSaveState] = useState<SaveState>("idle");
+  const [fullReviewSaveError, setFullReviewSaveError] = useState<string | null>(null);
+  const [fullReviewOpen, setFullReviewOpen] = useState(false);
+  const [fullReviewLoading, setFullReviewLoading] = useState(false);
+  const [fullReviewLoadError, setFullReviewLoadError] = useState<string | null>(null);
+  const fullReviewRequest = useRef<AbortController | null>(null);
   const [version, setVersion] = useState(1);
   const [finalTranscript, setFinalTranscript] = useState("");
   const [notes, setNotes] = useState("");
@@ -513,6 +601,7 @@ export default function TaskWorkspacePage() {
   const [statusDirty, setStatusDirty] = useState(false);
   const [piiDirty, setPiiDirty] = useState(false);
   const [saveState, setSaveState] = useState<SaveState>("idle");
+  const [savingCheckpoints, setSavingCheckpoints] = useState<VerificationSectionKey[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [sectionErrors, setSectionErrors] = useState<Record<string, string>>({});
   const [verifiedSections, setVerifiedSections] =
@@ -538,7 +627,15 @@ export default function TaskWorkspacePage() {
     mode: "none",
     savedAt: null
   });
-  const savingRef = useRef(false);
+  const saveScope = `${activeOrganizationId ?? ""}:${taskId}`;
+  const saveScopeRef = useRef(saveScope);
+  saveScopeRef.current = saveScope;
+  const saveInFlightRef = useRef<{ scope: string; result: Promise<boolean> } | null>(null);
+  const completingScopeRef = useRef<string | null>(null);
+  const savedTaskRef = useRef<TaskDetail | null>(null);
+  const editSnapshot = { finalTranscript, notes, status, metadata, customMetadata, piiAnnotations };
+  const editSnapshotRef = useRef(editSnapshot);
+  editSnapshotRef.current = editSnapshot;
   const versionRef = useRef(1);
   const transcriptTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [transcriptSelection, setTranscriptSelection] = useState<{
@@ -552,6 +649,8 @@ export default function TaskWorkspacePage() {
   const retryTimeoutRef = useRef<number | null>(null);
   const retryAttemptRef = useRef(0);
   const saveAllRef = useRef<(versionOverride?: number) => Promise<boolean>>(async () => false);
+  const fullReviewSavingRef = useRef(false);
+  const fullReviewTranscriptRef = useRef("");
   const wordAudioRef = useRef<HTMLAudioElement | null>(null);
   const wordStopAtRef = useRef<number | null>(null);
   const wordStopTimerRef = useRef<number | null>(null);
@@ -573,14 +672,52 @@ export default function TaskWorkspacePage() {
   const [reviewComment, setReviewComment] = useState("");
   const [reviewBusy, setReviewBusy] = useState(false);
 
-  const hasUnsavedChanges = transcriptDirty || metadataDirty || notesDirty || statusDirty || piiDirty;
-  const allSectionsVerified = (Object.keys(verificationSectionLabels) as VerificationSectionKey[]).every(
+  const metadataEnabled = activeOrganization?.settings.metadata_enabled !== false;
+  const piiEnabled = activeOrganization?.settings.pii_enabled !== false;
+  const audioMaskingEnabled = piiEnabled && activeOrganization?.settings.audio_masking_enabled !== false;
+  const enabledVerificationSections = useMemo<VerificationSectionKey[]>(
+    () => [
+      "transcript",
+      ...(piiEnabled ? (["pii"] as VerificationSectionKey[]) : []),
+      ...(audioMaskingEnabled ? (["masking"] as VerificationSectionKey[]) : []),
+      ...(metadataEnabled ? (["metadata"] as VerificationSectionKey[]) : []),
+    ],
+    [audioMaskingEnabled, metadataEnabled, piiEnabled]
+  );
+  const transcriptDependentSections = useMemo<VerificationSectionKey[]>(
+    () => ["transcript", ...(piiEnabled ? (["pii"] as VerificationSectionKey[]) : []), ...(audioMaskingEnabled ? (["masking"] as VerificationSectionKey[]) : [])],
+    [audioMaskingEnabled, piiEnabled]
+  );
+  const visibleInspectorTabs = useMemo(
+    () =>
+      inspectorTabs.filter((tab) => {
+        if (tab.key === "metadata") return metadataEnabled;
+        if (tab.key === "pii") return piiEnabled;
+        return true;
+      }),
+    [metadataEnabled, piiEnabled]
+  );
+  const visibleTourSteps = useMemo(
+    () =>
+      annotatorTourSteps.filter((step) => {
+        if (step.inspectorPanel === "metadata" || step.id === "metadata") return metadataEnabled;
+        if (step.inspectorPanel === "pii" || step.id.startsWith("pii-")) return piiEnabled;
+        if (step.id.startsWith("mask-") || step.targetId === "audio-mask-controls") return audioMaskingEnabled;
+        return true;
+      }),
+    [audioMaskingEnabled, metadataEnabled, piiEnabled]
+  );
+  const hasUnsavedChanges =
+    transcriptDirty || notesDirty || statusDirty || (metadataEnabled && metadataDirty) || (piiEnabled && piiDirty);
+  const allSectionsVerified = enabledVerificationSections.every(
     (key) => verifiedSections[key]
   );
-  const maskingApprovalBlocked = piiAnnotations.length > 0 && (!maskedAudioUrl || maskIntervalsDirty);
+  const maskingApprovalBlocked = audioMaskingEnabled && piiAnnotations.length > 0 && (!maskedAudioUrl || maskIntervalsDirty);
   const draftStorageKey = taskId ? buildDraftKey(taskId, user?.id) : null;
   const backendBase = useMemo(() => resolveBackendOrigin(), []);
-  const saveSectionStatuses = (Object.entries(saveSectionLabels) as Array<[SaveSectionKey, string]>).map(
+  const saveSectionStatuses = (Object.entries(saveSectionLabels) as Array<[SaveSectionKey, string]>).filter(
+    ([key]) => (key === "metadata" ? metadataEnabled : key === "pii" ? piiEnabled : true)
+  ).map(
     ([key, label]) => {
       const isDirty =
         key === "transcript"
@@ -600,6 +737,40 @@ export default function TaskWorkspacePage() {
     }
   );
   const visibleSaveSectionStatuses = saveSectionStatuses.filter((section) => section.state !== "saved");
+  const assembledSegmentTranscript = useMemo(() => {
+    if (!audioGroup) return finalTranscript.trim();
+    return audioGroup.chunks
+      .map((chunk) => (chunk.task_id === task?.id ? finalTranscript : chunk.final_transcript ?? "").trim())
+      .filter(Boolean)
+      .join("\n");
+  }, [audioGroup, finalTranscript, task?.id]);
+  const fullReviewSeedTranscript = useMemo(() => {
+    if (!audioGroup) return "";
+    return audioGroup.chunks
+      .map((chunk) => (chunk.seed_transcript ?? "").trim())
+      .filter(Boolean)
+      .join("\n");
+  }, [audioGroup]);
+  const fullReviewDirty = fullReviewTranscript !== fullReviewOriginalTranscript;
+  const fullReviewSourceLabel =
+    audioGroup?.full_transcript_source === "saved_review" ? "Saved full-call review" : "Seeded from segment ASR";
+  const fullReviewSeedSourceSummary = useMemo(() => {
+    if (!audioGroup) return "";
+    const entries = Object.entries(audioGroup.full_transcript_seed_source_counts ?? {})
+      .filter(([, count]) => count > 0)
+      .sort(([leftKey], [rightKey]) => leftKey.localeCompare(rightKey));
+    if (entries.length === 0) return "No seed transcript available";
+    return entries
+      .map(([key, count]) => `${key.replaceAll("_", " ")}: ${count}`)
+      .join(" | ");
+  }, [audioGroup]);
+  const fullReviewComparison = useMemo(
+    () => diffWordCounts(assembledSegmentTranscript, fullReviewTranscript),
+    [assembledSegmentTranscript, fullReviewTranscript]
+  );
+  const fullReviewHasConflict =
+    Boolean(fullReviewTranscript.trim() || assembledSegmentTranscript.trim()) &&
+    (fullReviewComparison.missingWords.length > 0 || fullReviewComparison.extraWords.length > 0);
   const guidedTourMilestones = useMemo<AnnotatorGuidedTourMilestone[]>(
     () => {
       const workflowAlreadyComplete = workflowSavedStatuses.includes(status);
@@ -618,6 +789,7 @@ export default function TaskWorkspacePage() {
           id: "pii-detect",
           label: "PII reviewed",
           complete:
+            !piiEnabled ||
             workflowAlreadyComplete ||
             verifiedSections.pii ||
             (Boolean(finalTranscript.trim()) && piiDetectionReviewedTranscript === finalTranscript),
@@ -625,7 +797,11 @@ export default function TaskWorkspacePage() {
         {
           id: "mask-controls",
           label: "Masked audio checked",
-          complete: workflowAlreadyComplete || piiAnnotations.length === 0 || Boolean(maskedAudioUrl && !maskIntervalsDirty),
+          complete:
+            !audioMaskingEnabled ||
+            workflowAlreadyComplete ||
+            piiAnnotations.length === 0 ||
+            Boolean(maskedAudioUrl && !maskIntervalsDirty),
         },
         {
           id: "save-sections",
@@ -646,8 +822,10 @@ export default function TaskWorkspacePage() {
       maskedAudioUrl,
       piiAnnotations.length,
       piiDetectionReviewedTranscript,
+      piiEnabled,
       status,
       task,
+      audioMaskingEnabled,
       verifiedSections.pii,
       verifiedSections.transcript,
     ]
@@ -658,11 +836,15 @@ export default function TaskWorkspacePage() {
       const transcriptHasContent = Boolean(finalTranscript.trim());
       const transcriptReady = workflowAlreadyComplete || verifiedSections.transcript || transcriptHasContent;
       const piiDetectionReady =
+        !piiEnabled ||
         workflowAlreadyComplete ||
         verifiedSections.pii ||
         (transcriptHasContent && piiDetectionReviewedTranscript === finalTranscript);
       const maskedAudioReady =
-        workflowAlreadyComplete || piiAnnotations.length === 0 || Boolean(maskedAudioUrl && !maskIntervalsDirty);
+        !audioMaskingEnabled ||
+        workflowAlreadyComplete ||
+        piiAnnotations.length === 0 ||
+        Boolean(maskedAudioUrl && !maskIntervalsDirty);
       const checkpointsReady = workflowAlreadyComplete || allSectionsVerified;
 
       return {
@@ -696,7 +878,7 @@ export default function TaskWorkspacePage() {
           disabled: saveState === "saving" || autoMaskingBusy,
           hint: checkpointsReady
             ? "All required checkpoint cards are saved."
-            : "Save Transcript, PII, Audio Masking, and Metadata before completing.",
+            : `Save ${enabledVerificationSections.map((section) => verificationSectionLabels[section]).join(", ")} before completing.`,
         },
         "ready-to-complete": {
           complete: checkpointsReady,
@@ -710,7 +892,9 @@ export default function TaskWorkspacePage() {
     [
       alignmentBusy,
       allSectionsVerified,
+      audioMaskingEnabled,
       autoMaskingBusy,
+      enabledVerificationSections,
       finalTranscript,
       maskIntervalsDirty,
       maskedAudioUrl,
@@ -718,6 +902,7 @@ export default function TaskWorkspacePage() {
       piiAnnotations.length,
       piiDetectionBusy,
       piiDetectionReviewedTranscript,
+      piiEnabled,
       saveState,
       status,
       verifiedSections.pii,
@@ -729,17 +914,28 @@ export default function TaskWorkspacePage() {
     if (!accessToken || !taskId) return;
     const token: string = accessToken;
     const resolvedTaskId: string = taskId;
-    let cancelled = false;
+    const controller = new AbortController();
+    const { signal } = controller;
 
     async function loadTask() {
       setLoading(true);
+      setTask(null);
+      savedTaskRef.current = null;
+      setAudioUrl(null);
+      setAudioGroup(null);
+      setFullAudioUrl(null);
+      applyFullReviewState(null);
+      setFullReviewOpen(false);
+      setFullReviewLoading(false);
+      setFullReviewLoadError(null);
+      setSavingCheckpoints([]);
       try {
-        const [fetchedTask, signedAudio] = await Promise.all([
-          fetchTask(token, resolvedTaskId),
-          fetchAudioURL(token, resolvedTaskId),
+        const [fetchedTask, signedAudio, labelsResponse] = await Promise.all([
+          fetchTask(token, resolvedTaskId, signal),
+          fetchAudioURL(token, resolvedTaskId, signal),
+          piiEnabled ? fetchPIILabels(token, signal).catch(() => ({ items: [] })) : { items: [] },
         ]);
-        const labelsResponse = await fetchPIILabels(token).catch(() => ({ items: [] }));
-        if (cancelled) return;
+        if (signal.aborted) return;
         let activeTask = fetchedTask;
         let startError: string | null = null;
         if (fetchedTask.status === "Not Started" && (user?.role === "ANNOTATOR" || user?.role === "REVIEWER")) {
@@ -749,10 +945,10 @@ export default function TaskWorkspacePage() {
           } catch (err) {
             startError = err instanceof APIError ? err.message : "Failed to start task";
           }
-          if (cancelled) return;
+          if (signal.aborted) return;
         }
         applyTaskState(activeTask);
-        setPiiLabelOptions(toPIILabelOptions(labelsResponse.items));
+        setPiiLabelOptions(piiEnabled ? toPIILabelOptions(labelsResponse.items) : []);
         retryAttemptRef.current = 0;
         clearRetryTimer();
 
@@ -784,18 +980,26 @@ export default function TaskWorkspacePage() {
         setAudioUrl(`${backendBase}${signedAudio.url}`);
         setError(startError);
       } catch (err) {
-        if (cancelled) return;
+        if (signal.aborted) return;
         setError(err instanceof APIError ? err.message : "Failed to load task");
       } finally {
-        if (!cancelled) setLoading(false);
+        if (!signal.aborted) setLoading(false);
       }
     }
 
     loadTask();
     return () => {
-      cancelled = true;
+      controller.abort();
+      fullReviewRequest.current?.abort();
+      fullReviewRequest.current = null;
     };
-  }, [accessToken, taskId, backendBase, draftStorageKey, user?.role]);
+  }, [accessToken, taskId, backendBase, draftStorageKey, piiEnabled, user?.role, activeOrganizationId]);
+
+  useEffect(() => {
+    if (!visibleInspectorTabs.some((tab) => tab.key === activeInspectorPanel)) {
+      setActiveInspectorPanel("compare");
+    }
+  }, [activeInspectorPanel, visibleInspectorTabs]);
 
   useEffect(() => {
     if (!hasUnsavedChanges || !taskId) return;
@@ -803,7 +1007,15 @@ export default function TaskWorkspacePage() {
       void saveAll();
     }, 1500);
     return () => window.clearTimeout(timeout);
-  }, [hasUnsavedChanges, finalTranscript, piiAnnotations, metadata, customMetadata, notes, status, taskId]);
+  }, [hasUnsavedChanges, finalTranscript, piiAnnotations, metadata, customMetadata, notes, status, taskId, version]);
+
+  useEffect(() => {
+    if (!fullReviewOpen || !fullReviewDirty || !accessToken || !task?.id || !audioGroup) return;
+    const timeout = window.setTimeout(() => {
+      void saveFullReviewTranscript();
+    }, 1200);
+    return () => window.clearTimeout(timeout);
+  }, [fullReviewOpen, fullReviewDirty, fullReviewTranscript, accessToken, task?.id, audioGroup?.group_key, fullReviewVersion]);
 
   useEffect(() => {
     if (piiLabelOptions.some((label) => label.key === selectionLabel)) {
@@ -815,6 +1027,10 @@ export default function TaskWorkspacePage() {
   useEffect(() => {
     hasUnsavedChangesRef.current = hasUnsavedChanges;
   }, [hasUnsavedChanges]);
+
+  useEffect(() => {
+    fullReviewTranscriptRef.current = fullReviewTranscript;
+  }, [fullReviewTranscript]);
 
   useEffect(() => {
     versionRef.current = version;
@@ -859,16 +1075,24 @@ export default function TaskWorkspacePage() {
   }, [status, originalStatus]);
 
   useEffect(() => {
+    if (!piiEnabled) {
+      setPiiDirty(false);
+      return;
+    }
     const normalizedCurrent = sanitizePIIAnnotations(finalTranscript, piiAnnotations);
     const normalizedOriginal = sanitizePIIAnnotations(finalTranscript, originalPIIAnnotations);
     setPiiDirty(JSON.stringify(normalizedCurrent) !== JSON.stringify(normalizedOriginal));
-  }, [finalTranscript, piiAnnotations, originalPIIAnnotations]);
+  }, [finalTranscript, originalPIIAnnotations, piiAnnotations, piiEnabled]);
 
   useEffect(() => {
     piiAnnotationsRef.current = piiAnnotations;
   }, [piiAnnotations]);
 
   useEffect(() => {
+    if (!metadataEnabled) {
+      setMetadataDirty(false);
+      return;
+    }
     const coreChanged =
       metadata.speaker_gender !== originalMetadata.speaker_gender ||
       metadata.speaker_role !== originalMetadata.speaker_role ||
@@ -887,7 +1111,7 @@ export default function TaskWorkspacePage() {
       }
     });
     setMetadataDirty(coreChanged || customChanged);
-  }, [customMetadata, metadata, originalCustomMetadata, originalMetadata]);
+  }, [customMetadata, metadata, metadataEnabled, originalCustomMetadata, originalMetadata]);
 
   useEffect(() => {
     if (!task || !draftStorageKey) return;
@@ -973,6 +1197,9 @@ export default function TaskWorkspacePage() {
 
   useEffect(() => {
     function handleKeydown(event: KeyboardEvent) {
+      if (task?.workflow_type === "AUDIO_COMPARISON") {
+        return;
+      }
       const key = event.key.toLowerCase();
       const editableTarget = isEditableShortcutTarget(event.target);
       const transcriptTarget = event.target === transcriptTextareaRef.current;
@@ -989,7 +1216,7 @@ export default function TaskWorkspacePage() {
         return;
       }
 
-      if (event.altKey && key === "m" && (!editableTarget || transcriptTarget)) {
+      if (piiEnabled && event.altKey && key === "m" && (!editableTarget || transcriptTarget)) {
         event.preventDefault();
         handleAddPIIFromSelection(selectionLabel);
         return;
@@ -1029,8 +1256,12 @@ export default function TaskWorkspacePage() {
     return () => window.removeEventListener("keydown", handleKeydown);
   });
 
-  function applyTaskState(nextTask: TaskDetail, options: { preserveVerification?: boolean } = {}) {
+  function applyTaskState(
+    nextTask: TaskDetail,
+    options: { preserveVerification?: boolean; submittedEdits?: typeof editSnapshot } = {},
+  ) {
     setTask(nextTask);
+    savedTaskRef.current = nextTask;
     setVersion(nextTask.version);
     versionRef.current = nextTask.version;
     const nextCoreMetadata: CoreMetadataState = {
@@ -1048,25 +1279,35 @@ export default function TaskWorkspacePage() {
     );
     const nextTranscript = nextTask.final_transcript ?? "";
     const persistedPII = sanitizePIIAnnotations(nextTranscript, nextTask.pii_annotations ?? []);
-    const nextPIIAnnotations =
-      persistedPII.length > 0 ? persistedPII : detectPIIAnnotations(nextTranscript);
+    const nextPIIAnnotations = piiEnabled
+      ? persistedPII.length > 0
+        ? persistedPII
+        : detectPIIAnnotations(nextTranscript)
+      : [];
 
-    setFinalTranscript(nextTranscript);
-    setNotes(nextTask.notes ?? "");
-    setStatus(nextTask.status);
-    setMetadata(nextCoreMetadata);
-    setCustomMetadata(nextCustomMetadata);
-    setPiiAnnotations(nextPIIAnnotations);
-    setTranscriptSelection(null);
-    setAlignmentWords(nextTask.alignment_words ?? []);
-    setAlignmentMessage(nextTask.alignment_words?.length ? null : "Align the transcript to enable word playback.");
-    setMaskedAudioUrl(null);
-    setMaskedIntervals(nextTask.masked_audio_intervals ?? []);
-    setAcceptedMaskIntervals(nextTask.masked_audio_reference_intervals ?? []);
-    setAlignmentMaskIntervals(nextTask.masked_audio_alignment_intervals ?? []);
-    setMaskedAudioMode(nextTask.masked_audio_mode ?? null);
-    setMaskIntervalsDirty(false);
-    setActiveWordIndex(null);
+    const currentEdits = editSnapshotRef.current;
+    const submitted = options.submittedEdits;
+    const transcriptUnchanged = !submitted || submitted.finalTranscript === currentEdits.finalTranscript;
+    if (transcriptUnchanged) {
+      setFinalTranscript(nextTranscript);
+      setTranscriptSelection(null);
+      setAlignmentWords(nextTask.alignment_words ?? []);
+      setAlignmentMessage(nextTask.alignment_words?.length ? null : "Align the transcript to enable word playback.");
+      setMaskedAudioUrl(null);
+      setMaskedIntervals(nextTask.masked_audio_intervals ?? []);
+      setAcceptedMaskIntervals(nextTask.masked_audio_reference_intervals ?? []);
+      setAlignmentMaskIntervals(nextTask.masked_audio_alignment_intervals ?? []);
+      setMaskedAudioMode(nextTask.masked_audio_mode ?? null);
+      setMaskIntervalsDirty(false);
+      setActiveWordIndex(null);
+    }
+    if (!submitted || submitted.notes === currentEdits.notes) setNotes(nextTask.notes ?? "");
+    if (!submitted || submitted.status === currentEdits.status) setStatus(nextTask.status);
+    if (!submitted || submitted.metadata === currentEdits.metadata) setMetadata(nextCoreMetadata);
+    if (!submitted || submitted.customMetadata === currentEdits.customMetadata) setCustomMetadata(nextCustomMetadata);
+    if (transcriptUnchanged && (!submitted || submitted.piiAnnotations === currentEdits.piiAnnotations)) {
+      setPiiAnnotations(nextPIIAnnotations);
+    }
 
     setOriginalTranscript(nextTranscript);
     setOriginalNotes(nextTask.notes ?? "");
@@ -1075,15 +1316,95 @@ export default function TaskWorkspacePage() {
     setOriginalCustomMetadata(nextCustomMetadata);
     setOriginalPIIAnnotations(nextPIIAnnotations);
 
-    setTranscriptDirty(false);
-    setMetadataDirty(false);
-    setNotesDirty(false);
-    setStatusDirty(false);
-    setPiiDirty(false);
-    setSaveState("saved");
+    if (!submitted) {
+      setTranscriptDirty(false);
+      setMetadataDirty(false);
+      setNotesDirty(false);
+      setStatusDirty(false);
+      setPiiDirty(false);
+      setSaveState("saved");
+    }
     setSectionErrors({});
     if (!options.preserveVerification) {
       setVerifiedSections(deriveSectionSaveState(nextTask.status, nextPIIAnnotations, nextTask.masked_audio_intervals ?? []));
+    }
+  }
+
+  function applyFullReviewState(nextGroup: TaskAudioGroup | null) {
+    const nextTranscript = nextGroup?.full_transcript_text ?? "";
+    setFullReviewTranscript(nextTranscript);
+    setFullReviewOriginalTranscript(nextTranscript);
+    setFullReviewVersion(nextGroup?.full_transcript_review_version ?? null);
+    setFullReviewSaveState(nextGroup ? "saved" : "idle");
+    setFullReviewSaveError(null);
+  }
+
+  async function handleFullReviewToggle() {
+    if (fullReviewOpen) {
+      if (fullReviewDirty) {
+        await saveFullReviewTranscript();
+      }
+      setFullReviewOpen(false);
+      return;
+    }
+
+    if (!accessToken || !task || fullReviewRequest.current) return;
+    const controller = new AbortController();
+    fullReviewRequest.current = controller;
+    setFullReviewLoading(true);
+    setFullReviewLoadError(null);
+    try {
+      const refreshedGroup = await fetchTaskAudioGroup(accessToken, task.id, controller.signal);
+      if (controller.signal.aborted) return;
+      setAudioGroup(refreshedGroup);
+      setFullAudioUrl(refreshedGroup.full_audio_url ? `${backendBase}${refreshedGroup.full_audio_url}` : null);
+      if (!fullReviewDirty) applyFullReviewState(refreshedGroup);
+      setFullReviewOpen(refreshedGroup.chunk_count > 1);
+    } catch {
+      if (!controller.signal.aborted) setFullReviewLoadError("Could not load the full recording. Try again.");
+    } finally {
+      if (fullReviewRequest.current === controller) {
+        fullReviewRequest.current = null;
+        setFullReviewLoading(false);
+      }
+    }
+  }
+
+  async function saveFullReviewTranscript(): Promise<boolean> {
+    if (!accessToken || !task?.id || !audioGroup || fullReviewSavingRef.current || !fullReviewDirty) {
+      return false;
+    }
+
+    const transcriptSnapshot = fullReviewTranscript;
+    const versionSnapshot = fullReviewVersion;
+    fullReviewSavingRef.current = true;
+    setFullReviewSaveState("saving");
+    setFullReviewSaveError(null);
+    try {
+      const refreshedGroup = await saveTaskAudioGroupFullTranscript(accessToken, task.id, {
+        transcript: transcriptSnapshot,
+        review_version: versionSnapshot,
+      });
+      setAudioGroup(refreshedGroup);
+      setFullAudioUrl(refreshedGroup.full_audio_url ? `${backendBase}${refreshedGroup.full_audio_url}` : null);
+      setFullReviewOriginalTranscript(refreshedGroup.full_transcript_text ?? "");
+      setFullReviewVersion(refreshedGroup.full_transcript_review_version ?? null);
+      const changedWhileSaving = fullReviewTranscriptRef.current !== transcriptSnapshot;
+      setFullReviewTranscript(changedWhileSaving ? fullReviewTranscriptRef.current : (refreshedGroup.full_transcript_text ?? ""));
+      setFullReviewSaveState(changedWhileSaving ? "unsaved" : "saved");
+      return true;
+    } catch (err) {
+      const message =
+        err instanceof APIError && err.status === 409
+          ? "Full transcript changed elsewhere. Refresh the full recording review, then try again."
+          : err instanceof APIError
+            ? err.message
+            : "Failed to save full transcript";
+      setFullReviewSaveError(message);
+      setFullReviewSaveState("error");
+      return false;
+    } finally {
+      fullReviewSavingRef.current = false;
     }
   }
 
@@ -1201,8 +1522,18 @@ export default function TaskWorkspacePage() {
     return false;
   }
 
-  async function saveAll(versionOverride?: number): Promise<boolean> {
-    if (!accessToken || !taskId || savingRef.current) return false;
+  function saveAll(versionOverride?: number): Promise<boolean> {
+    if (saveScope !== saveScopeRef.current) return Promise.resolve(false);
+    if (saveInFlightRef.current?.scope === saveScope) return saveInFlightRef.current.result;
+    const result = persistEdits(versionOverride).finally(() => {
+      if (saveInFlightRef.current?.result === result) saveInFlightRef.current = null;
+    });
+    saveInFlightRef.current = { scope: saveScope, result };
+    return result;
+  }
+
+  async function persistEdits(versionOverride?: number): Promise<boolean> {
+    if (!accessToken || !taskId) return false;
     const token: string = accessToken;
     const resolvedTaskId: string = taskId;
     const validationErrors = collectTextValidationErrors();
@@ -1211,13 +1542,12 @@ export default function TaskWorkspacePage() {
     }
     if (!hasUnsavedChanges && !versionOverride) return true;
 
-    savingRef.current = true;
     setSaveState("saving");
     setError(null);
     setSectionErrors({});
 
     const sanitizedPIIAnnotations = sanitizePIIAnnotations(finalTranscript, piiAnnotations);
-    let currentVersion = versionOverride ?? version;
+    const currentVersion = versionOverride ?? versionRef.current;
     const dirtySections: string[] = [];
     try {
       const payload: Parameters<typeof patchTaskCombined>[2] = { version: currentVersion };
@@ -1226,7 +1556,7 @@ export default function TaskWorkspacePage() {
         dirtySections.push("transcript");
       }
 
-      if (metadataDirty) {
+      if (metadataEnabled && metadataDirty) {
         const parsedDuration = metadata.duration_seconds.trim() ? Number(metadata.duration_seconds) : null;
         payload.speaker_gender = metadata.speaker_gender || null;
         payload.speaker_role = metadata.speaker_role || null;
@@ -1247,7 +1577,7 @@ export default function TaskWorkspacePage() {
         dirtySections.push("status");
       }
 
-      if (piiDirty) {
+      if (piiEnabled && piiDirty) {
         payload.pii_annotations = sanitizedPIIAnnotations;
         dirtySections.push("pii");
       }
@@ -1262,16 +1592,20 @@ export default function TaskWorkspacePage() {
       }
 
       const response = await patchTaskCombined(token, resolvedTaskId, payload);
-      currentVersion = response.task.version;
-      setVersion(currentVersion);
-      applyTaskState(response.task, { preserveVerification: true });
-      setSaveState("saved");
+      if (saveScope !== saveScopeRef.current) return false;
+      const latest = editSnapshotRef.current;
+      const hasNewerEdits = (Object.keys(editSnapshot) as Array<keyof typeof editSnapshot>)
+        .some((field) => editSnapshot[field] !== latest[field]);
+      applyTaskState(response.task, { preserveVerification: true, submittedEdits: hasNewerEdits ? editSnapshot : undefined });
+      setSaveState(hasNewerEdits ? "unsaved" : "saved");
       clearRetryTimer();
       retryAttemptRef.current = 0;
+      if (hasNewerEdits) return false;
       clearLocalDraft();
       setDraftState({ mode: "none", savedAt: null });
       return true;
     } catch (err) {
+      if (saveScope !== saveScopeRef.current) return false;
       if (err instanceof APIError && err.status === 409) {
         const detail = (err.payload as { detail?: { server_task?: TaskDetail; conflicting_fields?: string[] } })
           ?.detail;
@@ -1289,7 +1623,15 @@ export default function TaskWorkspacePage() {
         setError(message);
         setSectionErrors(
           Object.fromEntries(
-            (dirtySections.length ? dirtySections : ["transcript", "metadata", "notes", "status", "pii"]).map(
+            (dirtySections.length
+              ? dirtySections
+              : [
+                  "transcript",
+                  ...(metadataEnabled ? ["metadata"] : []),
+                  "notes",
+                  "status",
+                  ...(piiEnabled ? ["pii"] : []),
+                ]).map(
               (section) => [section, message]
             )
           )
@@ -1303,8 +1645,6 @@ export default function TaskWorkspacePage() {
         }
       }
       return false;
-    } finally {
-      savingRef.current = false;
     }
   }
   saveAllRef.current = saveAll;
@@ -1403,6 +1743,10 @@ export default function TaskWorkspacePage() {
   }
 
   async function runPIIDetection(options: { includeMl?: boolean; mergeExisting?: boolean; auto?: boolean } = {}) {
+    if (!piiEnabled) {
+      setPiiDetectionMessage("PII review is disabled for this organization.");
+      return;
+    }
     const transcript = finalTranscript;
     if (!transcript.trim()) {
       setPiiDetectionMessage("Add transcript text before running PII detection.");
@@ -1482,6 +1826,7 @@ export default function TaskWorkspacePage() {
   }
 
   function handleInspectorTabClick(tabKey: InspectorPanelKey) {
+    if (!visibleInspectorTabs.some((tab) => tab.key === tabKey)) return;
     setActiveInspectorPanel(tabKey);
     if (tabKey === "pii") {
       void runPIIDetection({ includeMl: true, mergeExisting: true, auto: true });
@@ -1490,7 +1835,7 @@ export default function TaskWorkspacePage() {
 
   function handleTourStepChange(step: AnnotatorGuidedTourStep) {
     const targetPanel = step.inspectorPanel;
-    if (!targetPanel || !inspectorTabs.some((tab) => tab.key === targetPanel)) {
+    if (!targetPanel || !visibleInspectorTabs.some((tab) => tab.key === targetPanel)) {
       return;
     }
     handleInspectorTabClick(targetPanel as InspectorPanelKey);
@@ -1503,10 +1848,12 @@ export default function TaskWorkspacePage() {
         transcriptTextareaRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
         return true;
       case "run-pii-detection":
+        if (!piiEnabled) return true;
         setActiveInspectorPanel("pii");
         await handleDetectPII();
         return true;
       case "create-masked-audio":
+        if (!audioMaskingEnabled) return true;
         if (piiAnnotations.length === 0) {
           return true;
         }
@@ -1524,8 +1871,7 @@ export default function TaskWorkspacePage() {
   }
 
   async function handleSavePendingGuidedSections() {
-    const sections: VerificationSectionKey[] = ["transcript", "pii", "masking", "metadata"];
-    for (const section of sections) {
+    for (const section of enabledVerificationSections) {
       if (!verifiedSections[section]) {
         await handleSaveSection(section);
       }
@@ -1549,6 +1895,7 @@ export default function TaskWorkspacePage() {
   }
 
   function handleAddPIIFromSelection(label: string = selectionLabel) {
+    if (!piiEnabled) return;
     const activeSelection =
       transcriptSelection ??
       (() => {
@@ -1608,6 +1955,7 @@ export default function TaskWorkspacePage() {
   }
 
   function handleChangePII(annotations: PIIAnnotation[]) {
+    if (!piiEnabled) return;
     const sanitized = sanitizePIIAnnotations(finalTranscript, annotations);
     setPiiAnnotations(sanitized);
     setMaskedAudioUrl(null);
@@ -1648,6 +1996,7 @@ export default function TaskWorkspacePage() {
   }
 
   function handleAudioMaskModeChange(mode: AudioMaskMode) {
+    if (!audioMaskingEnabled) return;
     setAudioMaskMode(mode);
     if (maskedAudioUrl && maskedAudioMode !== mode) {
       setMaskedAudioUrl(null);
@@ -1660,6 +2009,7 @@ export default function TaskWorkspacePage() {
   }
 
   function handleMaskIntervalsChange(nextIntervals: AudioMaskInterval[]) {
+    if (!audioMaskingEnabled) return;
     setMaskedIntervals(nextIntervals);
     setMaskIntervalsDirty(true);
     setMaskedAudioUrl(null);
@@ -1697,6 +2047,10 @@ export default function TaskWorkspacePage() {
 
   async function handleMaskPIIAudio(force = false, options: { skipSave?: boolean } = {}) {
     if (!accessToken || !taskId) return false;
+    if (!audioMaskingEnabled) {
+      setError("Audio masking is disabled for this organization.");
+      return false;
+    }
     const customMaskIntervals = maskedIntervals.length > 0 ? maskedIntervals : null;
     if (piiAnnotations.length === 0 && !customMaskIntervals) {
       setError("Add at least one PII annotation before masking audio.");
@@ -1795,64 +2149,88 @@ export default function TaskWorkspacePage() {
   }
 
   async function handleSaveSection(section: VerificationSectionKey) {
+    if (savingCheckpoints.includes(section)) return;
+    if (!enabledVerificationSections.includes(section)) {
+      setVerifiedSections((prev) => ({ ...prev, [section]: true }));
+      return;
+    }
     if (section === "masking" && maskingApprovalBlocked) {
       setError("Generate and check masked audio before saving audio masking.");
       return;
     }
 
-    const saved = await saveAll();
-    if (!saved) return;
-    setVerifiedSections((prev) => ({ ...prev, [section]: true }));
-    setError(null);
+    setSavingCheckpoints((pending) => [...pending, section]);
+    try {
+      const saved = await saveAll();
+      if (!saved || saveScope !== saveScopeRef.current) return;
+      setVerifiedSections((prev) => ({ ...prev, [section]: true }));
+      setError(null);
 
-    if (section === "pii" && piiAnnotations.length > 0) {
-      setAutoMaskingBusy(true);
-      setAlignmentMessage("Aligning and masking...");
-      setVerifiedSections((prev) => ({ ...prev, masking: false }));
-      try {
-        const aligned = await handleGenerateAlignment(false, { skipSave: true });
-        if (!aligned) return;
-        await handleMaskPIIAudio(false, { skipSave: true });
-      } finally {
-        setAutoMaskingBusy(false);
+      if (section === "pii" && audioMaskingEnabled && piiAnnotations.length > 0) {
+        setAutoMaskingBusy(true);
+        setAlignmentMessage("Aligning and masking...");
+        setVerifiedSections((prev) => ({ ...prev, masking: false }));
+        try {
+          const aligned = await handleGenerateAlignment(false, { skipSave: true });
+          if (!aligned) return;
+          await handleMaskPIIAudio(false, { skipSave: true });
+        } finally {
+          setAutoMaskingBusy(false);
+        }
+      }
+    } finally {
+      if (saveScope === saveScopeRef.current) {
+        setSavingCheckpoints((pending) => pending.filter((key) => key !== section));
       }
     }
   }
 
   async function handleSaveAndNext() {
-    if (!accessToken || !taskId || !allSectionsVerified) return false;
+    if (!accessToken || !taskId || !allSectionsVerified || completingScopeRef.current === saveScope) return false;
+    completingScopeRef.current = saveScope;
+    try {
+      const saved = await saveAll();
+      if (!saved || saveScope !== saveScopeRef.current) return false;
 
-    const saved = await saveAll();
-    if (!saved) return false;
-
-    let nextTask = task;
-    const targetStatuses = automaticStatusPath(status);
-    if (targetStatuses.length > 0) {
-      setSaveState("saving");
-      setError(null);
-      try {
+      let nextTask = savedTaskRef.current;
+      if (!nextTask || nextTask.id !== taskId) return false;
+      const targetStatuses = automaticStatusPath(nextTask.status);
+      if (targetStatuses.length > 0) {
+        setSaveState("saving");
+        setError(null);
         for (const targetStatus of targetStatuses) {
           const response = await patchTaskCombined(accessToken, taskId, {
             version: versionRef.current,
             status: targetStatus,
             comment: "All required sections verified",
           });
+          if (saveScope !== saveScopeRef.current) return false;
           nextTask = response.task;
           applyTaskState(response.task, { preserveVerification: true });
         }
         setSaveState("saved");
-      } catch (err) {
-        const message = err instanceof APIError ? err.message : "Failed to complete task";
-        setSaveState("error");
-        setError(message);
-        setSectionErrors({ status: message });
-        return false;
       }
-    }
 
-    const nextTaskId = nextTask?.next_task_id ?? task?.next_task_id;
-    router.push(nextTaskId ? `/tasks/${nextTaskId}` : "/tasks");
-    return true;
+      const nextTaskId = nextTask.next_task_id;
+      if (targetStatuses.includes("Completed")) recordSubmission(nextTask);
+      router.push(nextTaskId ? `/tasks/${nextTaskId}` : "/tasks");
+      return true;
+    } catch (err) {
+      if (saveScope !== saveScopeRef.current) return false;
+      const message = err instanceof APIError ? err.message : "Failed to complete task";
+      setSaveState("error");
+      setError(message);
+      setSectionErrors({ status: message });
+      return false;
+    } finally {
+      if (completingScopeRef.current === saveScope) completingScopeRef.current = null;
+    }
+  }
+
+  function recordSubmission(saved: TaskDetail) {
+    if (user?.role === "ANNOTATOR" && saved.status === "Completed" && saved.upload_job_id) {
+      rememberTaskSubmission(saved.upload_job_id, user.id, activeOrganizationId);
+    }
   }
 
   async function handleReviewDecision(targetStatus: Extract<TaskStatus, "Approved" | "Rejected">) {
@@ -1923,6 +2301,36 @@ export default function TaskWorkspacePage() {
     );
   }
 
+  const submissionProgress = accessToken && user?.role === "ANNOTATOR" && task.upload_job_id ? (
+    <TaskProgressPanel
+      key={`${user.id}:${activeOrganizationId ?? "default"}:${task.id}`}
+      token={accessToken}
+      viewerId={user.id}
+      organizationId={activeOrganizationId}
+      batchId={task.upload_job_id}
+      showTeamProgress={false}
+    />
+  ) : null;
+
+  if (task.workflow_type === "AUDIO_COMPARISON") {
+    return (
+      <AudioComparisonWorkspace
+        accessToken={accessToken}
+        backendBase={backendBase}
+        initialTask={task}
+        initialOriginalAudioUrl={audioUrl}
+        loadError={error}
+        canReview={user?.role === "ADMIN" || user?.role === "REVIEWER"}
+        userEmail={user?.email ?? "signed-in user"}
+        submissionProgress={submissionProgress}
+        onSubmitted={recordSubmission}
+      />
+    );
+  }
+
+  const canReviewRecording = task.can_review_recording ?? /\.(?:wav|opus)(?:[?#].*)?$/i.test(task.file_location);
+  const hasMultipleRecordingSegments = Boolean(audioGroup && audioGroup.chunk_count > 1);
+
   return (
     <section className="animate-fade-in space-y-4">
       <div
@@ -1931,6 +2339,7 @@ export default function TaskWorkspacePage() {
       >
         Confidential task | {user?.email ?? "signed-in user"} | {task.external_id}
       </div>
+      {submissionProgress}
       <div
         data-tour-id="task-overview"
         className="relative overflow-hidden rounded-[1.35rem] border border-[#e4e7ee] bg-[linear-gradient(135deg,#ffffff_0%,#f6f8fb_100%)] shadow-[0_22px_48px_-40px_rgba(15,23,42,0.45)]"
@@ -1951,7 +2360,7 @@ export default function TaskWorkspacePage() {
             <div data-tour-id="top-actions" className="flex flex-wrap items-center justify-end gap-2">
               {user?.role === "ANNOTATOR" ? (
                 <AnnotatorGuidedTour
-                  steps={annotatorTourSteps}
+                  steps={visibleTourSteps}
                   milestones={guidedTourMilestones}
                   actionStatus={guidedTourActionStatus}
                   forceStartKey={requestedTour ? `${taskId}:tour` : null}
@@ -1975,6 +2384,7 @@ export default function TaskWorkspacePage() {
                 <button
                   type="button"
                   onClick={() => void handleSaveAndNext()}
+                  aria-keyshortcuts="Control+Enter Meta+Enter"
                   className="oa-btn-primary px-4 py-1.5 text-sm font-medium"
                 >
                   {task.next_task_id ? "Save and Next" : "Save and Finish"}
@@ -1987,18 +2397,22 @@ export default function TaskWorkspacePage() {
             <span className="rounded-full border border-[#e2e8f0] bg-white px-3 py-1 text-xs font-medium text-[#374151]">
               {task.transcript_variants.length} ASR source{task.transcript_variants.length === 1 ? "" : "s"}
             </span>
-            <span className="rounded-full border border-[#e2e8f0] bg-white px-3 py-1 text-xs font-medium text-[#374151]">
-              {piiAnnotations.length} PII label{piiAnnotations.length === 1 ? "" : "s"}
-            </span>
+            {piiEnabled ? (
+              <span className="rounded-full border border-[#e2e8f0] bg-white px-3 py-1 text-xs font-medium text-[#374151]">
+                {piiAnnotations.length} PII label{piiAnnotations.length === 1 ? "" : "s"}
+              </span>
+            ) : null}
             <span className="rounded-full border border-[#e2e8f0] bg-white px-3 py-1 text-xs font-medium text-[#374151]">
               {task.assignee_name ? `Assignee: ${task.assignee_name}` : "Unassigned"}
             </span>
             <span className="rounded-full border border-[#e2e8f0] bg-white px-3 py-1 text-xs font-medium text-[#374151]">
               {task.last_tagger_name ? `Last Tagger: ${task.last_tagger_name}` : "Last Tagger: —"}
             </span>
-            <span className="rounded-full border border-[#e2e8f0] bg-white px-3 py-1 text-xs font-medium text-[#374151]">
-              Duration {formatDurationLabel(metadata.duration_seconds)}
-            </span>
+            {metadataEnabled ? (
+              <span className="rounded-full border border-[#e2e8f0] bg-white px-3 py-1 text-xs font-medium text-[#374151]">
+                Duration {formatDurationLabel(metadata.duration_seconds)}
+              </span>
+            ) : null}
           </div>
 
           <div
@@ -2047,14 +2461,18 @@ export default function TaskWorkspacePage() {
             aria-label="Section save status"
             className="mt-3 grid gap-2 md:grid-cols-4"
           >
-            {(Object.entries(verificationSectionLabels) as Array<[VerificationSectionKey, string]>).map(
-              ([key, label]) => {
+            {enabledVerificationSections.map(
+              (key) => {
+                const label = verificationSectionLabels[key];
                 const verified = verifiedSections[key];
                 const runningAutomation = key === "pii" && autoMaskingBusy;
-                const disabled = autoMaskingBusy || (key === "masking" && maskingApprovalBlocked);
+                const savingCheckpoint = savingCheckpoints.includes(key);
+                const disabled = savingCheckpoint || autoMaskingBusy || (key === "masking" && maskingApprovalBlocked);
                 const titleLabel = key === "transcript" ? "Compare Transcripts" : label;
                 const buttonLabel = runningAutomation
                   ? "Aligning and masking..."
+                  : savingCheckpoint
+                    ? `Saving ${label}…`
                   : verified
                     ? `${label} Saved`
                     : `Save ${label}`;
@@ -2069,7 +2487,7 @@ export default function TaskWorkspacePage() {
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-semibold">{titleLabel}</span>
-                      <span>{runningAutomation ? "Saving" : verified ? "Saved" : "Pending"}</span>
+                      <span>{runningAutomation || savingCheckpoint ? "Saving" : verified ? "Saved" : "Pending"}</span>
                     </div>
                     <button
                       type="button"
@@ -2143,7 +2561,7 @@ export default function TaskWorkspacePage() {
             <ShortcutHint keys="J / L" label="Rewind or forward 5s" />
             <ShortcutHint keys="Ctrl + S" label="Save current edits" />
             <ShortcutHint keys="Ctrl + Enter" label="Save and next" />
-            <ShortcutHint keys="Alt + M" label="Tag selected PII" />
+            {piiEnabled ? <ShortcutHint keys="Alt + M" label="Tag selected PII" /> : null}
             <ShortcutHint keys="Alt + ← / →" label="Move between tasks" />
           </div>
         </div>
@@ -2159,8 +2577,10 @@ export default function TaskWorkspacePage() {
             </div>
             <div className="mt-3 grid grid-cols-1 gap-2 text-xs text-[#4b5563]">
               <ReviewCheck label="Corrected transcript" ready={Boolean(finalTranscript.trim())} />
-              <ReviewCheck label="PII tags" ready={piiAnnotations.length > 0} />
-              <ReviewCheck label="Masked audio" ready={piiAnnotations.length === 0 || Boolean(maskedAudioUrl || maskedIntervals.length)} />
+              {piiEnabled ? <ReviewCheck label="PII tags" ready={piiAnnotations.length > 0} /> : null}
+              {audioMaskingEnabled ? (
+                <ReviewCheck label="Masked audio" ready={piiAnnotations.length === 0 || Boolean(maskedAudioUrl || maskedIntervals.length)} />
+              ) : null}
             </div>
             <label className="mt-3 block text-xs font-medium text-[#4b5563]">
               Review rejection reason
@@ -2200,54 +2620,56 @@ export default function TaskWorkspacePage() {
           <div data-tour-id="audio-workspace" className="oa-card p-4">
             <div className="mb-3 flex items-center justify-between gap-2">
               <h3 className="oa-title text-sm font-semibold uppercase tracking-[0.1em] text-[#4b5563]">Audio</h3>
-              <div data-tour-id="audio-mask-controls" className="flex flex-wrap items-center gap-2">
-                <div
-                  role="radiogroup"
-                  aria-label="PII Mask Audio Mode"
-                  className="inline-flex rounded-xl border border-[#d9d2ef] bg-[#fbf8ff] p-0.5"
-                >
-                  {audioMaskModeOptions.map((option) => (
-                    <button
-                      key={option.value}
-                      type="button"
-                      role="radio"
-                      aria-checked={audioMaskMode === option.value}
-                      disabled={alignmentBusy || maskingBusy || autoMaskingBusy}
-                      onClick={() => handleAudioMaskModeChange(option.value)}
-                      onKeyDown={(event) => handleAudioMaskModeKeyDown(event, option.value)}
-                      className={`rounded-lg px-2.5 py-1.5 text-xs font-medium transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#7c6cb0] ${
-                        audioMaskMode === option.value
-                          ? "bg-white text-[#21194d] shadow-[0_8px_18px_-14px_rgba(15,23,42,0.8)]"
-                          : "text-[#6b6384] hover:bg-white/70"
-                      } ${alignmentBusy || maskingBusy || autoMaskingBusy ? "cursor-not-allowed opacity-60" : ""}`}
-                    >
-                      {option.label}
-                    </button>
-                  ))}
+              {audioMaskingEnabled ? (
+                <div data-tour-id="audio-mask-controls" className="flex flex-wrap items-center gap-2">
+                  <div
+                    role="radiogroup"
+                    aria-label="PII Mask Audio Mode"
+                    className="inline-flex rounded-xl border border-[#d9d2ef] bg-[#fbf8ff] p-0.5"
+                  >
+                    {audioMaskModeOptions.map((option) => (
+                      <button
+                        key={option.value}
+                        type="button"
+                        role="radio"
+                        aria-checked={audioMaskMode === option.value}
+                        disabled={alignmentBusy || maskingBusy || autoMaskingBusy}
+                        onClick={() => handleAudioMaskModeChange(option.value)}
+                        onKeyDown={(event) => handleAudioMaskModeKeyDown(event, option.value)}
+                        className={`rounded-lg px-2.5 py-1.5 text-xs font-medium transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#7c6cb0] ${
+                          audioMaskMode === option.value
+                            ? "bg-white text-[#21194d] shadow-[0_8px_18px_-14px_rgba(15,23,42,0.8)]"
+                            : "text-[#6b6384] hover:bg-white/70"
+                        } ${alignmentBusy || maskingBusy || autoMaskingBusy ? "cursor-not-allowed opacity-60" : ""}`}
+                      >
+                        {option.label}
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleGenerateAlignment(false)}
+                    disabled={alignmentBusy || maskingBusy || autoMaskingBusy || !finalTranscript.trim()}
+                    className="oa-btn-secondary px-3 py-1.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {alignmentBusy ? "Aligning..." : "Align Words"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleMaskPIIAudio(false)}
+                    disabled={alignmentBusy || maskingBusy || autoMaskingBusy || (piiAnnotations.length === 0 && maskedIntervals.length === 0)}
+                    className="oa-btn-primary px-3 py-1.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {maskingBusy ? "Masking..." : maskIntervalsDirty ? "Update Mask" : "Mask PII"}
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => void handleGenerateAlignment(false)}
-                  disabled={alignmentBusy || maskingBusy || autoMaskingBusy || !finalTranscript.trim()}
-                  className="oa-btn-secondary px-3 py-1.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  {alignmentBusy ? "Aligning..." : "Align Words"}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleMaskPIIAudio(false)}
-                  disabled={alignmentBusy || maskingBusy || autoMaskingBusy || (piiAnnotations.length === 0 && maskedIntervals.length === 0)}
-                  className="oa-btn-primary px-3 py-1.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  {maskingBusy ? "Masking..." : maskIntervalsDirty ? "Update Mask" : "Mask PII"}
-                </button>
-              </div>
+              ) : null}
             </div>
             <AudioWaveformPlayer
               audioUrl={audioUrl}
-              highlightIntervals={maskedIntervals}
-              referenceIntervals={alignmentMaskIntervals}
-              editableIntervals={maskedIntervals.length > 0}
+              highlightIntervals={audioMaskingEnabled ? maskedIntervals : []}
+              referenceIntervals={audioMaskingEnabled ? alignmentMaskIntervals : []}
+              editableIntervals={audioMaskingEnabled && maskedIntervals.length > 0}
               onIntervalsChange={handleMaskIntervalsChange}
             />
             {alignmentMessage ? (
@@ -2255,7 +2677,166 @@ export default function TaskWorkspacePage() {
                 {alignmentMessage}
               </p>
             ) : null}
-            {maskedIntervals.length > 0 ? (
+            {canReviewRecording ? (
+              <div className="mt-3 rounded-xl border border-[#d9d2ef] bg-[#fbf8ff] p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+	                  <div>
+	                    <div className="flex flex-wrap items-center gap-2">
+	                      <p className="text-xs font-semibold uppercase tracking-[0.08em] text-[#4f4674]">Full Recording Review</p>
+	                      {hasMultipleRecordingSegments ? <span className="rounded-full border border-[#d9d2ef] bg-white px-2 py-0.5 text-[11px] font-semibold text-[#4f4674]">
+	                        {fullReviewSourceLabel}
+	                      </span> : null}
+	                      {fullReviewSaveState === "saving" ? (
+	                        <span className="rounded-full border border-[#bfdbfe] bg-[#eff6ff] px-2 py-0.5 text-[11px] font-semibold text-[#1d4ed8]">
+	                          Saving
+	                        </span>
+	                      ) : fullReviewSaveState === "error" ? (
+	                        <span className="rounded-full border border-[#fecaca] bg-[#fff1f2] px-2 py-0.5 text-[11px] font-semibold text-[#b91c1c]">
+	                          Save failed
+	                        </span>
+	                      ) : fullReviewDirty ? (
+	                        <span className="rounded-full border border-[#fed7aa] bg-[#fff7ed] px-2 py-0.5 text-[11px] font-semibold text-[#9a3412]">
+	                          Unsaved
+	                        </span>
+	                      ) : hasMultipleRecordingSegments ? (
+	                        <span className="rounded-full border border-[#bbf7d0] bg-[#f0fdf4] px-2 py-0.5 text-[11px] font-semibold text-[#166534]">
+	                          Saved
+	                        </span>
+	                      ) : null}
+	                    </div>
+	                    {audioGroup && audioGroup.chunk_count > 1 ? <p className="mt-0.5 text-xs text-[#6b6682]">
+	                      {audioGroup.group_label ?? "Recording"} | chunk {audioGroup.current_position}/{audioGroup.chunk_count}
+	                      {audioGroup.missing_transcript_count > 0
+                        ? ` | ${audioGroup.missing_transcript_count} segment transcript${audioGroup.missing_transcript_count === 1 ? "" : "s"} missing`
+                        : " | all segment transcripts present"}
+	                    </p> : null}
+	                    {audioGroup?.chunk_count === 1 ? <p className="mt-0.5 text-xs text-[#6b6682]">{audioGroup.message}</p> : null}
+	                    {fullReviewLoadError ? <p role="alert" className="mt-0.5 text-xs text-[#a13a3a]">{fullReviewLoadError}</p> : null}
+                  </div>
+                  {audioGroup?.chunk_count !== 1 ? <button
+                    type="button"
+                    onClick={() => void handleFullReviewToggle()}
+                    disabled={fullReviewLoading}
+                    className="oa-btn-secondary px-3 py-1.5 text-xs font-semibold"
+                  >
+                    {fullReviewLoading ? "Loading full recording…" : fullReviewOpen ? "Hide full audio" : "Review full audio"}
+                  </button> : null}
+                </div>
+                {fullReviewOpen && audioGroup ? (
+                  <div className="mt-3 space-y-3">
+                    {fullAudioUrl ? (
+                      <audio
+                        controls
+                        controlsList="nodownload"
+                        preload="metadata"
+                        className="w-full"
+                        onContextMenu={(event) => event.preventDefault()}
+                      >
+                        <source src={fullAudioUrl} />
+                      </audio>
+                    ) : (
+                      <p className="rounded-lg border border-[#f0c8c8] bg-white px-3 py-2 text-sm text-[#a13a3a]">
+                        {audioGroup.message ?? "Full audio is not available for this recording."}
+                      </p>
+                    )}
+	                    <div className="grid gap-2 text-xs text-[#4f4674] sm:grid-cols-4">
+	                      <span className="rounded-lg border border-[#e8def5] bg-white px-3 py-2">
+	                        Segment words: {fullReviewComparison.referenceWordCount}
+	                      </span>
+	                      <span className="rounded-lg border border-[#e8def5] bg-white px-3 py-2">
+	                        Review words: {fullReviewComparison.actualWordCount}
+	                      </span>
+	                      <span className="rounded-lg border border-[#e8def5] bg-white px-3 py-2">
+	                        Seed missing: {audioGroup.full_transcript_seed_missing_count}
+	                      </span>
+	                      <span
+	                        className={`rounded-lg border px-3 py-2 ${
+                          fullReviewHasConflict
+                            ? "border-[#ffd9a8] bg-[#fff8ec] text-[#925b17]"
+                            : "border-[#cdebd7] bg-[#f4fff7] text-[#2f6940]"
+                        }`}
+                      >
+                        Match: {fullReviewComparison.similarityPercent === null ? "--" : `${fullReviewComparison.similarityPercent}%`}
+                      </span>
+                    </div>
+	                    <label className="block text-xs font-semibold text-[#4f4674]">
+	                      Full-call transcript
+	                      <textarea
+	                        value={fullReviewTranscript}
+	                        onChange={(event) => {
+	                          setFullReviewTranscript(event.target.value);
+	                          setFullReviewSaveState("unsaved");
+	                          setFullReviewSaveError(null);
+	                        }}
+	                        rows={5}
+	                        className="oa-textarea mt-1 bg-white font-mono text-sm"
+	                        placeholder="Review or edit the complete call transcript here. This guide is saved separately from the segment transcript."
+	                      />
+	                    </label>
+	                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#6b6682]">
+	                      <span>{fullReviewSeedSourceSummary}</span>
+	                      {audioGroup.full_transcript_review_updated_at ? (
+	                        <span>Updated {new Date(audioGroup.full_transcript_review_updated_at).toLocaleString()}</span>
+	                      ) : null}
+	                    </div>
+	                    {fullReviewSaveError ? (
+	                      <p className="rounded-lg border border-[#fecaca] bg-[#fff1f2] px-3 py-2 text-xs text-[#b91c1c]">
+	                        {fullReviewSaveError}
+	                      </p>
+	                    ) : null}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <select
+                        value={task.id}
+                        onChange={(event) => router.push(`/tasks/${event.target.value}`)}
+                        className="oa-input min-w-[260px] px-3 py-2 text-xs"
+                        aria-label="Open a chunk from this recording"
+                      >
+	                        {audioGroup.chunks.map((chunk) => (
+	                          <option key={chunk.task_id} value={chunk.task_id}>
+	                            {chunk.position}. {chunk.filename} - {chunk.has_transcript ? "has transcript" : "missing transcript"} -{" "}
+	                            {chunk.seed_source_label ?? "no seed"}
+	                          </option>
+	                        ))}
+	                      </select>
+	                      <button
+	                        type="button"
+	                        onClick={() => {
+	                          setFullReviewTranscript(fullReviewSeedTranscript);
+	                          setFullReviewSaveState("unsaved");
+	                          setFullReviewSaveError(null);
+	                        }}
+	                        disabled={!fullReviewSeedTranscript.trim() && !fullReviewTranscript.trim()}
+	                        className="oa-btn-secondary px-3 py-2 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-50"
+	                      >
+	                        Reset to segment ASR seed
+	                      </button>
+                    </div>
+	                    {fullReviewHasConflict ? (
+	                      <div className="rounded-lg border border-[#ffd9a8] bg-[#fff8ec] px-3 py-2 text-xs text-[#925b17]">
+	                        <p className="font-semibold">Full-call review does not match the current segment transcripts.</p>
+	                        <p className="mt-1">
+	                          This is only a warning. Open the nearby chunk below and correct the segment transcript if the full-call context shows a mistake.
+	                        </p>
+	                        <div className="mt-2 grid gap-2 sm:grid-cols-2">
+	                          <p>
+	                            Segment-only words:{" "}
+	                            {fullReviewComparison.missingWords.slice(0, 12).join(", ") || "none"}
+	                          </p>
+	                          <p>
+	                            Full-review-only words: {fullReviewComparison.extraWords.slice(0, 12).join(", ") || "none"}
+	                          </p>
+	                        </div>
+	                      </div>
+	                    ) : (
+	                      <p className="rounded-lg border border-[#cdebd7] bg-[#f4fff7] px-3 py-2 text-xs text-[#2f6940]">
+	                        Full-call review matches the current segment transcripts.
+	                      </p>
+                    )}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+            {audioMaskingEnabled && maskedIntervals.length > 0 ? (
               <div className="mt-3 rounded-xl border border-[#fed7aa] bg-[#fff7ed] p-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <p className="text-xs font-semibold uppercase tracking-[0.08em] text-[#9a3412]">PII Mask Windows</p>
@@ -2314,7 +2895,7 @@ export default function TaskWorkspacePage() {
                 </div>
               </div>
             ) : null}
-            {maskedAudioUrl ? (
+            {audioMaskingEnabled && maskedAudioUrl ? (
               <div className="mt-3 rounded-xl border border-[#d7eadf] bg-[#f1fbf5] p-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2">
@@ -2364,7 +2945,7 @@ export default function TaskWorkspacePage() {
               onChange={(event) => {
                 setFinalTranscript(event.target.value);
                 setTranscriptSelection(null);
-                markSectionsUnverified(["transcript", "pii", "masking"]);
+                markSectionsUnverified(transcriptDependentSections);
                 setSaveState("unsaved");
               }}
               onSelect={syncTranscriptSelection}
@@ -2430,8 +3011,11 @@ export default function TaskWorkspacePage() {
 
         <aside data-tour-id="inspector-panel" className="oa-card p-3 sm:p-4">
           <div data-tour-id="inspector-tabs" className="rounded-xl border border-[#e5e7eb] bg-[#f8fafc] p-1">
-            <div className="grid grid-cols-4 gap-1">
-              {inspectorTabs.map((tab) => (
+            <div
+              className="grid gap-1"
+              style={{ gridTemplateColumns: `repeat(${visibleInspectorTabs.length}, minmax(0, 1fr))` }}
+            >
+              {visibleInspectorTabs.map((tab) => (
                 <button
                   key={tab.key}
                   type="button"
@@ -2457,14 +3041,14 @@ export default function TaskWorkspacePage() {
                   onCopy={(text) => {
                     setFinalTranscript(text);
                     setTranscriptSelection(null);
-                    markSectionsUnverified(["transcript", "pii", "masking"]);
+                    markSectionsUnverified(transcriptDependentSections);
                     setSaveState("unsaved");
                   }}
                 />
               </div>
             ) : null}
 
-            {activeInspectorPanel === "metadata" ? (
+            {metadataEnabled && activeInspectorPanel === "metadata" ? (
               <div data-tour-id="inspector-metadata">
                 <h3 className="oa-title mb-2 text-sm font-semibold">Metadata</h3>
                 <MetadataEditor
@@ -2486,7 +3070,7 @@ export default function TaskWorkspacePage() {
               </div>
             ) : null}
 
-            {activeInspectorPanel === "pii" ? (
+            {piiEnabled && activeInspectorPanel === "pii" ? (
               <div data-tour-id="inspector-pii">
                 <PIIAnnotator
                   transcript={finalTranscript}
@@ -2570,6 +3154,672 @@ export default function TaskWorkspacePage() {
       />
     </section>
   );
+}
+
+function AudioComparisonWorkspace({
+  accessToken,
+  backendBase,
+  initialTask,
+  initialOriginalAudioUrl,
+  loadError,
+  canReview,
+  userEmail,
+  submissionProgress,
+  onSubmitted,
+}: {
+  accessToken: string | null;
+  backendBase: string;
+  initialTask: TaskDetail;
+  initialOriginalAudioUrl: string | null;
+  loadError: string | null;
+  canReview: boolean;
+  userEmail: string;
+  submissionProgress: React.ReactNode;
+  onSubmitted: (saved: TaskDetail) => void;
+}) {
+  const router = useRouter();
+  const [currentTask, setCurrentTask] = useState<TaskDetail>(initialTask);
+  const [answers, setAnswers] = useState<QuestionnaireAnswers>(initialTask.questionnaire_answers ?? {});
+  const [version, setVersion] = useState(initialTask.version);
+  const [originalAudioUrl, setOriginalAudioUrl] = useState<string | null>(initialOriginalAudioUrl);
+  const [maskedComparisonAudioUrl, setMaskedComparisonAudioUrl] = useState<string | null>(null);
+  const [saveState, setSaveState] = useState<SaveState>("saved");
+  const [dirty, setDirty] = useState(false);
+  const [error, setError] = useState<string | null>(loadError);
+  const [reviewComment, setReviewComment] = useState("");
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const originalAudioRef = useRef<HTMLAudioElement | null>(null);
+  const maskedAudioRef = useRef<HTMLAudioElement | null>(null);
+  const answersRef = useRef<QuestionnaireAnswers>(initialTask.questionnaire_answers ?? {});
+  const dirtyRef = useRef(false);
+  const savingRef = useRef(false);
+  const versionRef = useRef(initialTask.version);
+
+  const questionnaire = currentTask.questionnaire_snapshot as {
+    title?: string;
+    description?: string | null;
+    version?: number | null;
+    questions?: QuestionnaireQuestion[];
+  };
+  const questions = useMemo(
+    () =>
+      Array.isArray(questionnaire.questions)
+        ? [...questionnaire.questions].sort((left, right) => left.sort_order - right.sort_order || left.id.localeCompare(right.id))
+        : [],
+    [questionnaire.questions]
+  );
+  const missingRequiredQuestions = useMemo(
+    () => questions.filter((question) => question.required && !questionnaireAnswerHasValue(answers[question.id])),
+    [answers, questions]
+  );
+  const canComplete = questions.length > 0 && missingRequiredQuestions.length === 0;
+  const isTerminal = ["Completed", "Needs Review", "Reviewed", "Approved", "Rejected"].includes(currentTask.status);
+
+  useEffect(() => {
+    answersRef.current = answers;
+  }, [answers]);
+
+  useEffect(() => {
+    dirtyRef.current = dirty;
+  }, [dirty]);
+
+  useEffect(() => {
+    versionRef.current = version;
+  }, [version]);
+
+  useEffect(() => {
+    setCurrentTask(initialTask);
+    setAnswers(initialTask.questionnaire_answers ?? {});
+    setVersion(initialTask.version);
+    setOriginalAudioUrl(initialOriginalAudioUrl);
+    setMaskedComparisonAudioUrl(null);
+    setSaveState("saved");
+    setDirty(false);
+    setError(loadError);
+    setReviewComment("");
+  }, [initialOriginalAudioUrl, initialTask, loadError]);
+
+  useEffect(() => {
+    if (!accessToken || !currentTask.id) return;
+    const token = accessToken;
+    const currentTaskId = currentTask.id;
+    let cancelled = false;
+
+    async function loadComparisonAudioUrls() {
+      const [originalResult, maskedResult] = await Promise.allSettled([
+        fetchComparisonAudioURL(token, currentTaskId, "original"),
+        fetchComparisonAudioURL(token, currentTaskId, "masked"),
+      ]);
+      if (cancelled) return;
+
+      if (originalResult.status === "fulfilled") {
+        setOriginalAudioUrl(`${backendBase}${originalResult.value.url}`);
+      }
+      if (maskedResult.status === "fulfilled") {
+        setMaskedComparisonAudioUrl(`${backendBase}${maskedResult.value.url}`);
+      } else {
+        setMaskedComparisonAudioUrl(null);
+        setError(maskedResult.reason instanceof APIError ? maskedResult.reason.message : "Masked audio is not available.");
+      }
+    }
+
+    void loadComparisonAudioUrls();
+    return () => {
+      cancelled = true;
+    };
+  }, [accessToken, backendBase, currentTask.id]);
+
+  useEffect(() => {
+    if (!dirty || !accessToken || savingRef.current) return;
+    const timeout = window.setTimeout(() => {
+      void saveAnswers();
+    }, 1200);
+    return () => window.clearTimeout(timeout);
+  }, [accessToken, answers, dirty]);
+
+  useEffect(() => {
+    function handleKeydown(event: KeyboardEvent) {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+        event.preventDefault();
+        void saveAnswers();
+        return;
+      }
+      if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && canComplete) {
+        event.preventDefault();
+        void completeTask();
+      }
+    }
+
+    window.addEventListener("keydown", handleKeydown);
+    return () => window.removeEventListener("keydown", handleKeydown);
+  }, [canComplete, accessToken]);
+
+  function updateAnswer(questionId: string, value: QuestionnaireAnswerValue) {
+    setAnswers((prev) => ({ ...prev, [questionId]: value }));
+    setDirty(true);
+    setSaveState("unsaved");
+    setError(null);
+  }
+
+  async function saveAnswers(targetStatus?: TaskStatus, comment?: string | null): Promise<TaskDetail | false> {
+    if (!accessToken || savingRef.current) return false;
+    const token = accessToken;
+    const currentTaskId = currentTask.id;
+    if (targetStatus === "Completed" && !canComplete) {
+      setError("Answer all required questions before completing this comparison.");
+      return false;
+    }
+
+    const answerSnapshot = answersRef.current;
+    const answerSnapshotKey = JSON.stringify(answerSnapshot);
+    savingRef.current = true;
+    setSaveState("saving");
+    setError(null);
+    try {
+      const response = await patchQuestionnaireAnswers(token, currentTaskId, {
+        version: versionRef.current,
+        questionnaire_answers: answerSnapshot,
+        status: targetStatus ?? null,
+        comment: comment ?? null,
+      });
+      setCurrentTask(response.task);
+      setVersion(response.task.version);
+      const returnedAnswers = response.task.questionnaire_answers ?? {};
+      const changedWhileSaving = JSON.stringify(answersRef.current) !== answerSnapshotKey;
+      setAnswers(changedWhileSaving ? answersRef.current : returnedAnswers);
+      setDirty(changedWhileSaving);
+      setSaveState(changedWhileSaving ? "unsaved" : "saved");
+      return response.task;
+    } catch (err) {
+      setSaveState("error");
+      setError(err instanceof APIError ? err.message : "Failed to save questionnaire answers");
+      return false;
+    } finally {
+      savingRef.current = false;
+    }
+  }
+
+  async function completeTask() {
+    setBusyAction("complete");
+    try {
+      const saved = await saveAnswers("Completed", "Audio comparison questionnaire completed");
+      if (!saved) return;
+      if (currentTask.status !== "Completed") onSubmitted(saved);
+      const nextTaskId = saved.next_task_id;
+      router.push(nextTaskId ? `/tasks/${nextTaskId}` : "/tasks");
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function reviewTask(targetStatus: Extract<TaskStatus, "Approved" | "Rejected" | "Needs Review">) {
+    const comment = reviewComment.trim();
+    if (targetStatus === "Rejected" && !comment) {
+      setError("Add a rejection reason before rejecting this comparison.");
+      return;
+    }
+    setBusyAction(targetStatus);
+    try {
+      const saved = await saveAnswers(targetStatus, comment || `Audio comparison ${targetStatus.toLowerCase()}`);
+      if (saved) {
+        setReviewComment("");
+      }
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  function syncMaskedToOriginal() {
+    const original = originalAudioRef.current;
+    const masked = maskedAudioRef.current;
+    if (!original || !masked) return;
+    masked.currentTime = original.currentTime;
+  }
+
+  function playBoth() {
+    const original = originalAudioRef.current;
+    const masked = maskedAudioRef.current;
+    if (!original || !masked) return;
+    masked.currentTime = original.currentTime;
+    void original.play();
+    void masked.play();
+  }
+
+  function pauseBoth() {
+    originalAudioRef.current?.pause();
+    maskedAudioRef.current?.pause();
+  }
+
+  return (
+    <section className="animate-fade-in space-y-4">
+      <div
+        aria-label="Confidential task watermark"
+        className="pointer-events-none rounded-xl border border-[#e6dcf2] bg-white/80 px-3 py-2 text-xs font-semibold uppercase tracking-[0.12em] text-[#514a70]"
+      >
+        Confidential comparison | {userEmail} | {currentTask.external_id}
+      </div>
+      {submissionProgress}
+
+      <div className="oa-card p-5 sm:p-6">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <p className="text-[11px] font-semibold uppercase tracking-[0.18em] text-[#6b7280]">Audio Comparison</p>
+            <div className="mt-1 flex flex-wrap items-center gap-2">
+              <h2 className="oa-title text-xl font-semibold">Task {currentTask.external_id}</h2>
+              <StatusBadge status={currentTask.status} />
+              <span className="rounded-full border border-[#dbeafe] bg-[#eff6ff] px-2.5 py-1 text-xs font-semibold text-[#1d4ed8]">
+                Original vs masked
+              </span>
+            </div>
+            <p className="mt-1 max-w-[900px] break-all text-xs text-[#6b7280]">Original: {currentTask.file_location}</p>
+            <p className="mt-1 max-w-[900px] break-all text-xs text-[#6b7280]">
+              Masked: {currentTask.comparison_audio_location ?? "Not configured"}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <button
+              type="button"
+              disabled={!currentTask.prev_task_id}
+              onClick={() => currentTask.prev_task_id && router.push(`/tasks/${currentTask.prev_task_id}`)}
+              className="oa-btn-secondary px-3 py-1.5 text-sm disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              Previous
+            </button>
+            <button
+              type="button"
+              onClick={() => void saveAnswers()}
+              disabled={saveState === "saving"}
+              className="oa-btn-secondary px-4 py-1.5 text-sm font-medium disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              {saveState === "saving" ? "Saving..." : "Save Now"}
+            </button>
+            <button
+              type="button"
+              onClick={() => void completeTask()}
+              disabled={!canComplete || saveState === "saving" || busyAction === "complete" || currentTask.status === "Completed"}
+              className="oa-btn-primary px-4 py-1.5 text-sm font-medium disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              {currentTask.next_task_id ? "Complete and Next" : "Complete"}
+            </button>
+          </div>
+        </div>
+
+        <div className="mt-4 grid gap-2 border-t border-[#ece3f7] pt-3 md:grid-cols-4">
+          <MiniStat label="Questionnaire" value={questionnaire.title ?? "Audio comparison"} />
+          <MiniStat label="Required left" value={missingRequiredQuestions.length} />
+          <MiniStat label="Answered" value={`${questions.filter((question) => questionnaireAnswerHasValue(answers[question.id])).length}/${questions.length}`} />
+          <MiniStat label="Save" value={saveState === "unsaved" ? "Pending" : saveState === "saving" ? "Saving" : saveState === "error" ? "Failed" : "Saved"} />
+        </div>
+      </div>
+
+      {error ? (
+        <div className="rounded-lg border border-[#f0c8c8] bg-[#fff3f3] px-3 py-2 text-sm text-[#a13a3a]">{error}</div>
+      ) : null}
+
+      <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+        <ComparisonAudioCard
+          title="Original audio"
+          path={currentTask.file_location}
+          audioUrl={originalAudioUrl}
+          audioRef={originalAudioRef}
+        />
+        <ComparisonAudioCard
+          title="Masked audio"
+          path={currentTask.comparison_audio_location}
+          audioUrl={maskedComparisonAudioUrl}
+          audioRef={maskedAudioRef}
+        />
+      </div>
+
+      <div className="oa-card p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="oa-title text-sm font-semibold">Playback Controls</h3>
+            <p className="mt-1 text-xs text-[#6b7280]">Use these when you want both players aligned for a quick A/B check.</p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button type="button" onClick={syncMaskedToOriginal} className="oa-btn-secondary px-3 py-1.5 text-xs font-semibold">
+              Sync masked to original
+            </button>
+            <button type="button" onClick={playBoth} className="oa-btn-secondary px-3 py-1.5 text-xs font-semibold">
+              Play both
+            </button>
+            <button type="button" onClick={pauseBoth} className="oa-btn-secondary px-3 py-1.5 text-xs font-semibold">
+              Pause both
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div className="oa-card p-5">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-[#797590]">Questionnaire</p>
+            <h3 className="oa-title mt-1 text-lg font-semibold">{questionnaire.title ?? "Audio comparison questionnaire"}</h3>
+            {questionnaire.description ? (
+              <p className="oa-subtext mt-1 max-w-3xl text-sm">{questionnaire.description}</p>
+            ) : null}
+          </div>
+          {questionnaire.version ? <span className="oa-chip">Version {questionnaire.version}</span> : null}
+        </div>
+
+        {questions.length > 0 ? (
+          <div className="mt-4 grid gap-3">
+            {questions.map((question, index) => (
+              <QuestionnaireQuestionInput
+                key={question.id}
+                question={question}
+                index={index + 1}
+                value={answers[question.id] ?? null}
+                onChange={(value) => updateAnswer(question.id, value)}
+              />
+            ))}
+          </div>
+        ) : (
+          <p className="mt-4 rounded-lg border border-[#f0c8c8] bg-[#fff3f3] px-3 py-2 text-sm text-[#a13a3a]">
+            This task does not have a questionnaire snapshot. Ask an admin to configure the organization questionnaire and re-import this comparison job.
+          </p>
+        )}
+
+        {missingRequiredQuestions.length > 0 ? (
+          <p className="mt-4 rounded-lg border border-[#ffd9a8] bg-[#fff8ec] px-3 py-2 text-sm text-[#925b17]">
+            Required before completion: {missingRequiredQuestions.map((question) => question.label).join(", ")}
+          </p>
+        ) : questions.length > 0 ? (
+          <p className="mt-4 rounded-lg border border-[#cdebd7] bg-[#f4fff7] px-3 py-2 text-sm text-[#2f6940]">
+            Required questions are answered. You can complete this comparison when your review is finished.
+          </p>
+        ) : null}
+      </div>
+
+      {canReview && isTerminal ? (
+        <div className="oa-card p-5">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h3 className="oa-title text-base font-semibold">Reviewer Decision</h3>
+              <p className="mt-1 text-sm text-[#6b7280]">Listen to both files, review answers, then approve or reject this comparison.</p>
+            </div>
+            <StatusBadge status={currentTask.status} />
+          </div>
+          <label className="mt-3 block text-xs font-medium text-[#4b5563]">
+            Decision note
+            <textarea
+              value={reviewComment}
+              onChange={(event) => setReviewComment(event.target.value)}
+              rows={3}
+              className="oa-textarea mt-1"
+              placeholder="Required when rejecting"
+            />
+          </label>
+          <div className="mt-3 flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => void reviewTask("Approved")}
+              disabled={Boolean(busyAction)}
+              className="oa-btn-primary px-3.5 py-2 text-sm font-medium disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              {busyAction === "Approved" ? "Saving..." : "Approve"}
+            </button>
+            <button
+              type="button"
+              onClick={() => void reviewTask("Rejected")}
+              disabled={Boolean(busyAction)}
+              className="rounded-lg border border-[#f0c8c8] bg-white px-3.5 py-2 text-sm font-semibold text-[#a13a3a] transition hover:bg-[#fff4f4] disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              Reject
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      <div className="oa-card p-4">
+        <div className="grid grid-cols-1 gap-2 text-xs text-[#4b5563] sm:grid-cols-3">
+          <ShortcutHint keys="Ctrl + S" label="Save answers" />
+          <ShortcutHint keys="Ctrl + Enter" label="Complete when ready" />
+          <ShortcutHint keys="Sync" label="Align masked playback" />
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function MiniStat({ label, value }: { label: string; value: string | number }) {
+  return (
+    <div className="rounded-lg border border-[#e8def5] bg-[#fbf8ff] px-3 py-2">
+      <p className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#77718f]">{label}</p>
+      <p className="mt-1 text-sm font-semibold text-[#272241]">{value}</p>
+    </div>
+  );
+}
+
+function ComparisonAudioCard({
+  title,
+  path,
+  audioUrl,
+  audioRef,
+}: {
+  title: string;
+  path: string | null;
+  audioUrl: string | null;
+  audioRef: RefObject<HTMLAudioElement | null>;
+}) {
+  return (
+    <div className="oa-card p-4">
+      <div className="mb-3">
+        <h3 className="oa-title text-sm font-semibold">{title}</h3>
+        <p className="mt-1 break-all text-xs text-[#6b7280]">{path ?? "No path configured"}</p>
+      </div>
+      {audioUrl ? (
+        <audio
+          ref={audioRef}
+          controls
+          controlsList="nodownload"
+          preload="metadata"
+          className="w-full"
+          onContextMenu={(event) => event.preventDefault()}
+        >
+          <source src={audioUrl} />
+        </audio>
+      ) : (
+        <p className="rounded-lg border border-[#f0c8c8] bg-[#fff3f3] px-3 py-3 text-sm text-[#a13a3a]">
+          Audio is not available. Check the mapped path and backend file access.
+        </p>
+      )}
+    </div>
+  );
+}
+
+function QuestionnaireQuestionInput({
+  question,
+  index,
+  value,
+  onChange,
+}: {
+  question: QuestionnaireQuestion;
+  index: number;
+  value: QuestionnaireAnswerValue;
+  onChange: (value: QuestionnaireAnswerValue) => void;
+}) {
+  const label = `${index}. ${question.label}${question.required ? " *" : ""}`;
+
+  return (
+    <div className="rounded-xl border border-[#e8def5] bg-[#fbf8ff] p-3">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <label className="text-sm font-semibold text-[#272241]" htmlFor={`question-${question.id}`}>
+          {label}
+        </label>
+        {question.scoring_key ? <span className="oa-chip">Score key: {question.scoring_key}</span> : null}
+      </div>
+      {question.help_text ? <p className="mt-1 text-xs text-[#6f6a89]">{question.help_text}</p> : null}
+      <div className="mt-3">
+        {renderQuestionControl(question, value, onChange)}
+      </div>
+    </div>
+  );
+}
+
+function renderQuestionControl(
+  question: QuestionnaireQuestion,
+  value: QuestionnaireAnswerValue,
+  onChange: (value: QuestionnaireAnswerValue) => void
+) {
+  if (question.field_type === "yes_no") {
+    const currentValue = typeof value === "string" ? value : value === true ? "yes" : value === false ? "no" : "";
+    return (
+      <div className="flex flex-wrap gap-2">
+        {["yes", "no"].map((option) => (
+          <button
+            key={option}
+            type="button"
+            onClick={() => onChange(option)}
+            className={`rounded-lg border px-4 py-2 text-sm font-semibold transition ${
+              currentValue === option
+                ? "border-[#221b4c] bg-[#221b4c] text-white"
+                : "border-[#d9d2ef] bg-white text-[#403a60] hover:bg-[#f8f4ff]"
+            }`}
+          >
+            {option === "yes" ? "Yes" : "No"}
+          </button>
+        ))}
+      </div>
+    );
+  }
+
+  if (question.field_type === "single_select") {
+    return (
+      <select
+        id={`question-${question.id}`}
+        value={typeof value === "string" ? value : ""}
+        onChange={(event) => onChange(event.target.value || null)}
+        className="oa-select bg-white"
+      >
+        <option value="">Select an option</option>
+        {question.options.map((option) => (
+          <option key={option} value={option}>
+            {option}
+          </option>
+        ))}
+      </select>
+    );
+  }
+
+  if (question.field_type === "multi_select") {
+    const selected = Array.isArray(value) ? value : [];
+    return (
+      <div className="grid gap-2 sm:grid-cols-2">
+        {question.options.map((option) => (
+          <label key={option} className="flex items-center gap-2 rounded-lg border border-[#e5dbf2] bg-white px-3 py-2 text-sm text-[#403a60]">
+            <input
+              type="checkbox"
+              checked={selected.includes(option)}
+              onChange={(event) => {
+                const next = event.target.checked
+                  ? [...selected, option]
+                  : selected.filter((item) => item !== option);
+                onChange(next);
+              }}
+              className="h-4 w-4 rounded border-[#cfc4df]"
+            />
+            {option}
+          </label>
+        ))}
+      </div>
+    );
+  }
+
+  if (question.field_type === "long_text") {
+    return (
+      <textarea
+        id={`question-${question.id}`}
+        value={typeof value === "string" ? value : ""}
+        onChange={(event) => onChange(event.target.value)}
+        rows={4}
+        className="oa-textarea bg-white"
+        placeholder="Write feedback or notes"
+      />
+    );
+  }
+
+  if (question.field_type === "number" || question.field_type === "rating") {
+    if (question.field_type === "rating") {
+      const currentScore =
+        typeof value === "number"
+          ? value
+          : typeof value === "string" && value.trim()
+            ? Number(value)
+            : null;
+      return (
+        <div className="grid gap-2 sm:grid-cols-5">
+          {Array.from({ length: 5 }, (_, scoreIndex) => {
+            const score = scoreIndex + 1;
+            const scoreLabel = question.options[scoreIndex] || "";
+            const selected = currentScore === score;
+            return (
+              <button
+                key={score}
+                type="button"
+                id={score === 1 ? `question-${question.id}` : undefined}
+                onClick={() => onChange(score)}
+                className={`min-h-[76px] rounded-xl border px-3 py-2 text-center transition ${
+                  selected
+                    ? "border-[#221b4c] bg-[#221b4c] text-white shadow-[0_10px_24px_rgba(34,27,76,0.18)]"
+                    : "border-[#d9d2ef] bg-white text-[#403a60] hover:bg-[#f8f4ff]"
+                }`}
+                aria-pressed={selected}
+                aria-label={`${score}${scoreLabel ? `, ${scoreLabel}` : ""}`}
+              >
+                <span className="block text-lg font-semibold leading-none">{score}</span>
+                <span className={`mt-2 block text-xs ${selected ? "text-white/80" : "text-[#6f6a89]"}`}>
+                  {scoreLabel || "No label"}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      );
+    }
+    return (
+      <input
+        id={`question-${question.id}`}
+        type="number"
+        step="any"
+        value={typeof value === "number" ? String(value) : typeof value === "string" ? value : ""}
+        onChange={(event) => onChange(event.target.value === "" ? null : Number(event.target.value))}
+        className="oa-input bg-white"
+        placeholder="Enter a number"
+      />
+    );
+  }
+
+  if (question.field_type === "date") {
+    return (
+      <input
+        id={`question-${question.id}`}
+        type="date"
+        value={typeof value === "string" ? value : ""}
+        onChange={(event) => onChange(event.target.value || null)}
+        className="oa-input bg-white"
+      />
+    );
+  }
+
+  return (
+    <input
+      id={`question-${question.id}`}
+      type="text"
+      value={typeof value === "string" ? value : ""}
+      onChange={(event) => onChange(event.target.value)}
+      className="oa-input bg-white"
+      placeholder="Short answer"
+    />
+  );
+}
+
+function questionnaireAnswerHasValue(value: QuestionnaireAnswerValue | undefined): boolean {
+  if (value === null || value === undefined) return false;
+  if (typeof value === "string") return value.trim().length > 0;
+  if (Array.isArray(value)) return value.some((item) => item.trim().length > 0);
+  return true;
 }
 
 function ShortcutHint({ keys, label }: { keys: string; label: string }) {

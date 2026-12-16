@@ -181,7 +181,7 @@ describe("AuthProvider security controls", () => {
       vi.advanceTimersByTime(DEVICE_SESSION_CHECK_INTERVAL_MS);
     });
 
-    expect(fetchCurrentUserRequest).toHaveBeenCalledWith("access-token");
+    expect(fetchCurrentUserRequest).toHaveBeenCalledWith("access-token", { sessionCheck: true });
     expect(readSession().accessToken).toBeNull();
     expect(screen.getByText("no-token")).toBeInTheDocument();
   });

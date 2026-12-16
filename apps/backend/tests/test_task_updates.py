@@ -1,13 +1,9 @@
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 
+from app.models.enums import TaskStatusEnum, UploadJobStatusEnum
 from app.models.task import AnnotationTask
+from app.models.upload import UploadFile, UploadJob
 from app.services.audio_alignment_service import AudioAlignmentService, transcript_hash
-
-INVALID_TRANSCRIPT_MESSAGE = (
-    "Invalid characters in transcript: only letters, numbers, spaces, line breaks and "
-    ". , ? ! - @ are allowed."
-)
-
 
 def _mapping():
     return {
@@ -113,19 +109,38 @@ def test_combined_task_save_updates_multiple_sections_once(client, auth_headers,
     assert task["last_tagger_email"] == "annotator@test.com"
 
 
-def test_combined_task_save_rejects_invalid_transcript_characters(client, auth_headers, sample_excel_bytes):
+def test_transcript_update_accepts_grammatical_punctuation(client, auth_headers, sample_excel_bytes):
     task_id = _create_task(client, auth_headers, sample_excel_bytes)
     detail_response = client.get(f"/api/v1/tasks/{task_id}", headers=auth_headers["annotator"])
     version = detail_response.json()["version"]
 
+    transcript = "I don't know — she said, “that's John's ₹5.00 (maybe).” #VIP & ready 🙂"
+    save_response = client.patch(
+        f"/api/v1/tasks/{task_id}/transcript",
+        headers=auth_headers["annotator"],
+        json={"version": version, "final_transcript": transcript},
+    )
+
+    assert save_response.status_code == 200
+    assert save_response.json()["task"]["final_transcript"] == transcript
+
+
+def test_combined_task_save_accepts_special_transcript_and_note_characters(client, auth_headers, sample_excel_bytes):
+    task_id = _create_task(client, auth_headers, sample_excel_bytes)
+    detail_response = client.get(f"/api/v1/tasks/{task_id}", headers=auth_headers["annotator"])
+    version = detail_response.json()["version"]
+    transcript = "Don't remove grammar: (A/B), ₹5.00, #VIP, “quoted text”, emoji 🙂."
+    notes = "Reviewer note: keep apostrophes, slashes /, brackets [], and symbols & %."
+
     save_response = client.patch(
         f"/api/v1/tasks/{task_id}",
         headers=auth_headers["annotator"],
-        json={"version": version, "final_transcript": "Combined corrected transcript (draft)"},
+        json={"version": version, "final_transcript": transcript, "notes": notes},
     )
 
-    assert save_response.status_code == 422
-    assert save_response.json()["detail"]["message"] == INVALID_TRANSCRIPT_MESSAGE
+    assert save_response.status_code == 200
+    assert save_response.json()["task"]["final_transcript"] == transcript
+    assert save_response.json()["task"]["notes"] == notes
 
 
 def test_combined_task_save_returns_conflict_for_stale_version(client, auth_headers, sample_excel_bytes):
@@ -456,7 +471,7 @@ def test_alignment_and_masked_audio_endpoints(client, auth_headers, sample_excel
         task.alignment_words = words
         task.alignment_transcript_hash = transcript_hash(task.final_transcript or "")
         task.alignment_model = "test-aligner"
-        task.alignment_updated_at = datetime.now(UTC)
+        task.alignment_updated_at = datetime.now(timezone.utc)
         return words
 
     mask_modes: list[str] = []
@@ -482,7 +497,7 @@ def test_alignment_and_masked_audio_endpoints(client, auth_headers, sample_excel
         accepted_reference_intervals = actual_intervals if custom_intervals else reference_intervals
         task.masked_audio_location = str(fake_path)
         task.masked_audio_pii_hash = "pii-hash"
-        task.masked_audio_updated_at = datetime.now(UTC)
+        task.masked_audio_updated_at = datetime.now(timezone.utc)
         task.masked_audio_intervals = actual_intervals
         task.masked_audio_reference_intervals = accepted_reference_intervals
         task.masked_audio_alignment_intervals = reference_intervals
@@ -585,6 +600,87 @@ def test_admin_can_assign_task_to_user(client, auth_headers, sample_excel_bytes,
     assert payload["assignee_email"] == "reviewer@test.com"
 
 
+def test_admin_can_create_parallel_assignment_copy(client, auth_headers, sample_excel_bytes, seed_users):
+    task_id = _create_task(client, auth_headers, sample_excel_bytes)
+    source = client.get(f"/api/v1/tasks/{task_id}", headers=auth_headers["admin"]).json()
+
+    duplicate_same_user = client.post(
+        f"/api/v1/tasks/{task_id}/assignment-copy",
+        headers=auth_headers["admin"],
+        json={"version": source["version"], "assignee_id": seed_users["annotator"].id},
+    )
+    assert duplicate_same_user.status_code == 409
+
+    copy_response = client.post(
+        f"/api/v1/tasks/{task_id}/assignment-copy",
+        headers=auth_headers["admin"],
+        json={"version": source["version"], "assignee_id": seed_users["reviewer"].id},
+    )
+    assert copy_response.status_code == 200
+    copied = copy_response.json()["task"]
+    assert copied["id"] != task_id
+    assert copied["external_id"].startswith(f"{source['external_id']}__copy-reviewer-test-com")
+    assert copied["file_location"] == source["file_location"]
+    assert copied["assignee_email"] == "reviewer@test.com"
+    assert copied["status"] == "Not Started"
+    assert copied["pii_annotations"] == []
+    assert [
+        (variant["source_key"], variant["source_label"], variant["transcript_text"])
+        for variant in copied["transcript_variants"]
+    ] == [
+        (variant["source_key"], variant["source_label"], variant["transcript_text"])
+        for variant in source["transcript_variants"]
+    ]
+
+    annotator_tasks = client.get("/api/v1/tasks", headers=auth_headers["annotator"]).json()["items"]
+    reviewer_tasks = client.get("/api/v1/tasks", headers=auth_headers["reviewer"]).json()["items"]
+    assert [task["id"] for task in annotator_tasks] == [task_id]
+    assert [task["id"] for task in reviewer_tasks] == [copied["id"]]
+
+    reviewer_update = client.patch(
+        f"/api/v1/tasks/{copied['id']}/transcript",
+        headers=auth_headers["reviewer"],
+        json={"version": copied["version"], "final_transcript": "reviewer transcript"},
+    )
+    assert reviewer_update.status_code == 200
+
+    original_after_copy_work = client.get(f"/api/v1/tasks/{task_id}", headers=auth_headers["annotator"]).json()
+    assert original_after_copy_work["final_transcript"] != "reviewer transcript"
+
+
+def test_admin_can_bulk_create_parallel_assignment_copies(client, auth_headers, sample_excel_bytes, seed_users):
+    first_task_id = _create_task(client, auth_headers, sample_excel_bytes, assign_to_annotator=False)
+    second_task_id = _create_task(client, auth_headers, sample_excel_bytes, assign_to_annotator=False)
+    tasks = {
+        task["id"]: task
+        for task in client.get("/api/v1/tasks", headers=auth_headers["admin"]).json()["items"]
+        if task["id"] in {first_task_id, second_task_id}
+    }
+
+    bulk = client.post(
+        "/api/v1/tasks/bulk-assignment-copies",
+        headers=auth_headers["admin"],
+        json={
+            "assignments": [
+                {
+                    "task_id": first_task_id,
+                    "version": tasks[first_task_id]["version"],
+                    "assignee_id": seed_users["reviewer"].id,
+                },
+                {
+                    "task_id": second_task_id,
+                    "version": tasks[second_task_id]["version"],
+                    "assignee_id": seed_users["reviewer"].id,
+                },
+            ]
+        },
+    )
+    assert bulk.status_code == 200
+    assert len(bulk.json()["created"]) == 2
+    assert bulk.json()["errors"] == []
+    assert {item["task"]["assignee_email"] for item in bulk.json()["created"]} == {"reviewer@test.com"}
+
+
 def test_unassigned_filter_claim_next_bulk_assignment_and_activity(client, auth_headers, sample_excel_bytes, seed_users):
     task_id = _create_task(client, auth_headers, sample_excel_bytes, assign_to_annotator=False)
 
@@ -623,6 +719,547 @@ def test_unassigned_filter_claim_next_bulk_assignment_and_activity(client, auth_
     activity_types = {item["type"] for item in activity.json()["items"]}
     assert {"audit", "status"}.issubset(activity_types)
     assert any(item["actor_email"] == "annotator@test.com" for item in activity.json()["items"])
+
+
+def test_admin_can_auto_balance_all_matching_tasks_beyond_current_page(client, auth_headers, db_session, seed_users):
+    upload_file = UploadFile(
+        original_filename="bulk-balance.xlsx",
+        stored_path="/tmp/bulk-balance.xlsx",
+        content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        uploaded_by_id=seed_users["admin"].id,
+    )
+    db_session.add(upload_file)
+    db_session.flush()
+    upload_job = UploadJob(
+        upload_file_id=upload_file.id,
+        created_by_id=seed_users["admin"].id,
+        status=UploadJobStatusEnum.IMPORTED,
+        preview_row_count=5,
+    )
+    db_session.add(upload_job)
+    db_session.flush()
+    tasks = []
+    for index in range(5):
+        task = AnnotationTask(
+            upload_job_id=upload_job.id,
+            external_id=f"BULK-BALANCE-{index}",
+            file_location=f"local:///tmp/bulk-balance-{index}.wav",
+            final_transcript="",
+            notes=None,
+            status=TaskStatusEnum.NOT_STARTED,
+            speaker_gender=None,
+            speaker_role=None,
+            language="en",
+            channel=None,
+            duration_seconds=None,
+            custom_metadata={},
+            original_row={},
+            pii_annotations=[],
+            alignment_words=[],
+        )
+        db_session.add(task)
+        tasks.append(task)
+    db_session.commit()
+
+    first_page = client.get("/api/v1/tasks?search=BULK-BALANCE&page_size=2", headers=auth_headers["admin"])
+    assert first_page.status_code == 200
+    assert len(first_page.json()["items"]) == 2
+    assert first_page.json()["total"] == 5
+
+    response = client.post(
+        "/api/v1/tasks/bulk-auto-balance",
+        headers=auth_headers["admin"],
+        json={
+            "filters": {
+                "search": "BULK-BALANCE",
+                "status": "Not Started",
+                "assignee_id": "unassigned",
+            },
+            "assignee_ids": [seed_users["annotator"].id, seed_users["reviewer"].id],
+        },
+    )
+    assert response.status_code == 200, response.json()
+    assert response.json() == {
+        "matched_count": 5,
+        "updated_count": 5,
+        "skipped_count": 0,
+        "assignee_count": 2,
+        "protected_call_count": 0,
+        "protected_task_count": 0,
+    }
+
+    assigned = client.get("/api/v1/tasks?search=BULK-BALANCE&page_size=10", headers=auth_headers["admin"]).json()["items"]
+    assignee_counts = {}
+    for task in assigned:
+        assignee_counts[task["assignee_email"]] = assignee_counts.get(task["assignee_email"], 0) + 1
+    assert assignee_counts == {"annotator@test.com": 3, "reviewer@test.com": 2}
+
+    activity = client.get(f"/api/v1/tasks/{tasks[0].id}/activity", headers=auth_headers["admin"]).json()["items"]
+    assert any(item["action"] == "BULK_AUTO_BALANCE_ASSIGNEE" for item in activity)
+
+
+def test_admin_auto_balance_keeps_segments_from_same_call_together(client, auth_headers, db_session, seed_users):
+    upload_file = UploadFile(
+        original_filename="call-balanced.csv",
+        stored_path="/tmp/call-balanced.csv",
+        content_type="text/csv",
+        uploaded_by_id=seed_users["admin"].id,
+    )
+    db_session.add(upload_file)
+    db_session.flush()
+    upload_job = UploadJob(
+        upload_file_id=upload_file.id,
+        created_by_id=seed_users["admin"].id,
+        status=UploadJobStatusEnum.IMPORTED,
+        preview_row_count=6,
+    )
+    db_session.add(upload_job)
+    db_session.flush()
+
+    for call_index in range(3):
+        for chunk_index in range(2):
+            db_session.add(
+                AnnotationTask(
+                    upload_job_id=upload_job.id,
+                    external_id=f"CALL-BALANCED-{call_index}-{chunk_index}",
+                    file_location=f"/calls/CALL-{call_index}/channel1/chunk_{chunk_index:04d}.wav",
+                    final_transcript="",
+                    notes=None,
+                    status=TaskStatusEnum.NOT_STARTED,
+                    speaker_gender=None,
+                    speaker_role=None,
+                    language="en",
+                    channel=None,
+                    duration_seconds=None,
+                    custom_metadata={},
+                    original_row={"call_id": f"CALL-{call_index}"},
+                    pii_annotations=[],
+                    alignment_words=[],
+                )
+            )
+    db_session.commit()
+
+    response = client.post(
+        "/api/v1/tasks/bulk-auto-balance",
+        headers=auth_headers["admin"],
+        json={
+            "filters": {
+                "search": "CALL-BALANCED",
+                "status": "Not Started",
+                "assignee_id": "unassigned",
+            },
+            "assignee_ids": [seed_users["annotator"].id, seed_users["reviewer"].id],
+        },
+    )
+    assert response.status_code == 200, response.json()
+    assert response.json()["updated_count"] == 6
+
+    assigned = client.get("/api/v1/tasks?search=CALL-BALANCED&page_size=10", headers=auth_headers["admin"]).json()[
+        "items"
+    ]
+    assignees_by_call: dict[str, set[str]] = {}
+    for task in assigned:
+        call_id = task["external_id"].rsplit("-", 1)[0]
+        assignees_by_call.setdefault(call_id, set()).add(task["assignee_email"])
+
+    assert assignees_by_call
+    assert all(len(assignees) == 1 for assignees in assignees_by_call.values())
+    assert {"annotator@test.com", "reviewer@test.com"}.issubset(
+        {next(iter(assignees)) for assignees in assignees_by_call.values()}
+    )
+
+
+def test_admin_auto_balance_protects_worked_call_groups(client, auth_headers, db_session, seed_users):
+    upload_file = UploadFile(
+        original_filename="protected-call-balanced.csv",
+        stored_path="/tmp/protected-call-balanced.csv",
+        content_type="text/csv",
+        uploaded_by_id=seed_users["admin"].id,
+    )
+    db_session.add(upload_file)
+    db_session.flush()
+    upload_job = UploadJob(
+        upload_file_id=upload_file.id,
+        created_by_id=seed_users["admin"].id,
+        status=UploadJobStatusEnum.IMPORTED,
+        preview_row_count=4,
+    )
+    db_session.add(upload_job)
+    db_session.flush()
+
+    protected_tasks = []
+    fresh_tasks = []
+    for call_id, target_list in [("WORKED-CALL", protected_tasks), ("FRESH-CALL", fresh_tasks)]:
+        for chunk_index in range(2):
+            task = AnnotationTask(
+                upload_job_id=upload_job.id,
+                external_id=f"PROTECTED-BALANCE-{call_id}-{chunk_index}",
+                file_location=f"/calls/{call_id}/channel1/chunk_{chunk_index:04d}.wav",
+                final_transcript="",
+                notes=None,
+                status=TaskStatusEnum.NOT_STARTED,
+                speaker_gender=None,
+                speaker_role=None,
+                language="en",
+                channel=None,
+                duration_seconds=None,
+                custom_metadata={},
+                original_row={"call_id": call_id},
+                pii_annotations=[],
+                alignment_words=[],
+                assignee_id=seed_users["annotator"].id,
+            )
+            db_session.add(task)
+            target_list.append(task)
+    protected_tasks[0].status = TaskStatusEnum.COMPLETED
+    protected_tasks[0].last_tagger_id = seed_users["annotator"].id
+    db_session.commit()
+
+    response = client.post(
+        "/api/v1/tasks/bulk-auto-balance",
+        headers=auth_headers["admin"],
+        json={
+            "filters": {"search": "PROTECTED-BALANCE", "status": None, "assignee_id": None},
+            "assignee_ids": [seed_users["reviewer"].id, seed_users["annotator"].id],
+        },
+    )
+
+    assert response.status_code == 200, response.json()
+    assert response.json()["matched_count"] == 4
+    assert response.json()["updated_count"] == 2
+    assert response.json()["protected_call_count"] == 1
+    assert response.json()["protected_task_count"] == 2
+
+    refreshed = {
+        task.external_id: task
+        for task in db_session.query(AnnotationTask)
+        .filter(AnnotationTask.external_id.like("PROTECTED-BALANCE-%"))
+        .all()
+    }
+    assert refreshed[protected_tasks[0].external_id].assignee_id == seed_users["annotator"].id
+    assert refreshed[protected_tasks[1].external_id].assignee_id == seed_users["annotator"].id
+    assert refreshed[fresh_tasks[0].external_id].assignee_id == seed_users["reviewer"].id
+    assert refreshed[fresh_tasks[1].external_id].assignee_id == seed_users["reviewer"].id
+
+
+def test_admin_can_split_assignment_by_call_batches(client, auth_headers, db_session, seed_users):
+    upload_file = UploadFile(
+        original_filename="call-split.csv",
+        stored_path="/tmp/call-split.csv",
+        content_type="text/csv",
+        uploaded_by_id=seed_users["admin"].id,
+    )
+    db_session.add(upload_file)
+    db_session.flush()
+    upload_job = UploadJob(
+        upload_file_id=upload_file.id,
+        created_by_id=seed_users["admin"].id,
+        status=UploadJobStatusEnum.IMPORTED,
+        preview_row_count=8,
+    )
+    db_session.add(upload_job)
+    db_session.flush()
+    tasks = []
+    for call_index in range(4):
+        for chunk_index in range(2):
+            task = AnnotationTask(
+                upload_job_id=upload_job.id,
+                external_id=f"CALL-SPLIT-{call_index}-{chunk_index}",
+                file_location=f"/calls/CALL-{call_index}/channel1/chunk_{chunk_index:04d}.wav",
+                final_transcript="",
+                notes=None,
+                status=TaskStatusEnum.NOT_STARTED,
+                speaker_gender=None,
+                speaker_role=None,
+                language="en",
+                channel=None,
+                duration_seconds=None,
+                custom_metadata={},
+                original_row={"call_id": f"CALL-{call_index}"},
+                pii_annotations=[],
+                alignment_words=[],
+            )
+            db_session.add(task)
+            tasks.append(task)
+    db_session.commit()
+
+    response = client.post(
+        "/api/v1/tasks/bulk-call-split",
+        headers=auth_headers["admin"],
+        json={
+            "filters": {
+                "search": "CALL-SPLIT",
+                "status": "Not Started",
+                "assignee_id": "unassigned",
+            },
+            "assignee_ids": [seed_users["annotator"].id, seed_users["reviewer"].id],
+            "calls_per_assignee": 2,
+            "call_id_column": "call_id",
+        },
+    )
+    assert response.status_code == 200, response.json()
+    payload = response.json()
+    assert payload["matched_count"] == 8
+    assert payload["matched_call_count"] == 4
+    assert payload["updated_count"] == 8
+    assert payload["skipped_count"] == 0
+    assert payload["assignments"] == [
+        {
+            "assignee_id": seed_users["annotator"].id,
+            "assignee_name": "Annotator",
+            "assignee_email": "annotator@test.com",
+            "call_count": 2,
+            "task_count": 4,
+            "duration_seconds": 240.0,
+        },
+        {
+            "assignee_id": seed_users["reviewer"].id,
+            "assignee_name": "Reviewer",
+            "assignee_email": "reviewer@test.com",
+            "call_count": 2,
+            "task_count": 4,
+            "duration_seconds": 240.0,
+        },
+    ]
+
+    refreshed_tasks = (
+        db_session.query(AnnotationTask)
+        .filter(AnnotationTask.external_id.like("CALL-SPLIT-%"))
+        .order_by(AnnotationTask.external_id.asc())
+        .all()
+    )
+    assignee_by_call = {}
+    for task in refreshed_tasks:
+        assignee_by_call.setdefault(task.original_row["call_id"], set()).add(task.assignee_id)
+    assert assignee_by_call == {
+        "CALL-0": {seed_users["annotator"].id},
+        "CALL-1": {seed_users["annotator"].id},
+        "CALL-2": {seed_users["reviewer"].id},
+        "CALL-3": {seed_users["reviewer"].id},
+    }
+
+    activity = client.get(f"/api/v1/tasks/{tasks[0].id}/activity", headers=auth_headers["admin"]).json()["items"]
+    assert any(item["action"] == "BULK_CALL_SPLIT_ASSIGNEE" for item in activity)
+
+
+def test_admin_call_split_protects_worked_call_groups(client, auth_headers, db_session, seed_users):
+    upload_file = UploadFile(
+        original_filename="protected-call-split.csv",
+        stored_path="/tmp/protected-call-split.csv",
+        content_type="text/csv",
+        uploaded_by_id=seed_users["admin"].id,
+    )
+    db_session.add(upload_file)
+    db_session.flush()
+    upload_job = UploadJob(
+        upload_file_id=upload_file.id,
+        created_by_id=seed_users["admin"].id,
+        status=UploadJobStatusEnum.IMPORTED,
+        preview_row_count=6,
+    )
+    db_session.add(upload_job)
+    db_session.flush()
+
+    for call_id in ["WORKED-CALL", "FRESH-CALL-1", "FRESH-CALL-2"]:
+        for chunk_index in range(2):
+            db_session.add(
+                AnnotationTask(
+                    upload_job_id=upload_job.id,
+                    external_id=f"PROTECTED-SPLIT-{call_id}-{chunk_index}",
+                file_location=f"/calls/{call_id}/channel1/chunk_{chunk_index:04d}.wav",
+                final_transcript="",
+                notes=None,
+                status=(
+                    TaskStatusEnum.COMPLETED
+                    if call_id == "WORKED-CALL" and chunk_index == 0
+                    else TaskStatusEnum.NOT_STARTED
+                ),
+                    speaker_gender=None,
+                    speaker_role=None,
+                    language="en",
+                    channel=None,
+                    duration_seconds=None,
+                    custom_metadata={},
+                original_row={"call_id": call_id},
+                pii_annotations=[],
+                alignment_words=[],
+                assignee_id=seed_users["annotator"].id if call_id == "WORKED-CALL" else None,
+                last_tagger_id=(
+                    seed_users["annotator"].id
+                    if call_id == "WORKED-CALL" and chunk_index == 0
+                    else None
+                ),
+            )
+        )
+    db_session.commit()
+
+    response = client.post(
+        "/api/v1/tasks/bulk-call-split",
+        headers=auth_headers["admin"],
+        json={
+            "filters": {"search": "PROTECTED-SPLIT", "status": None, "assignee_id": None},
+            "assignee_ids": [seed_users["reviewer"].id, seed_users["annotator"].id],
+            "calls_per_assignee": 1,
+            "call_id_column": "call_id",
+        },
+    )
+
+    assert response.status_code == 200, response.json()
+    payload = response.json()
+    assert payload["matched_count"] == 6
+    assert payload["matched_call_count"] == 3
+    assert payload["updated_count"] == 4
+    assert payload["protected_call_count"] == 1
+    assert payload["protected_task_count"] == 2
+    assert payload["assignments"] == [
+        {
+            "assignee_id": seed_users["reviewer"].id,
+            "assignee_name": "Reviewer",
+            "assignee_email": "reviewer@test.com",
+            "call_count": 1,
+            "task_count": 2,
+            "duration_seconds": 120.0,
+        },
+        {
+            "assignee_id": seed_users["annotator"].id,
+            "assignee_name": "Annotator",
+            "assignee_email": "annotator@test.com",
+            "call_count": 1,
+            "task_count": 2,
+            "duration_seconds": 120.0,
+        },
+    ]
+
+    refreshed_tasks = (
+        db_session.query(AnnotationTask)
+        .filter(AnnotationTask.external_id.like("PROTECTED-SPLIT-%"))
+        .order_by(AnnotationTask.external_id.asc())
+        .all()
+    )
+    assignee_by_call = {}
+    for task in refreshed_tasks:
+        assignee_by_call.setdefault(task.original_row["call_id"], set()).add(task.assignee_id)
+    assert assignee_by_call == {
+        "WORKED-CALL": {seed_users["annotator"].id},
+        "FRESH-CALL-1": {seed_users["reviewer"].id},
+        "FRESH-CALL-2": {seed_users["annotator"].id},
+    }
+
+
+def test_admin_can_balance_call_split_by_duration(client, auth_headers, db_session, seed_users):
+    upload_file = UploadFile(
+        original_filename="duration-call-split.csv",
+        stored_path="/tmp/duration-call-split.csv",
+        content_type="text/csv",
+        uploaded_by_id=seed_users["admin"].id,
+    )
+    db_session.add(upload_file)
+    db_session.flush()
+    upload_job = UploadJob(
+        upload_file_id=upload_file.id,
+        created_by_id=seed_users["admin"].id,
+        status=UploadJobStatusEnum.IMPORTED,
+        preview_row_count=8,
+    )
+    db_session.add(upload_job)
+    db_session.flush()
+
+    call_durations = {
+        "WORKED-CALL": [100, 100],
+        "LONG-CALL": [300, 300],
+        "SHORT-CALL-1": [100, 100],
+        "SHORT-CALL-2": [100, 100],
+    }
+    for call_id, durations in call_durations.items():
+        for chunk_index, duration in enumerate(durations):
+            db_session.add(
+                AnnotationTask(
+                    upload_job_id=upload_job.id,
+                    external_id=f"DURATION-SPLIT-{call_id}-{chunk_index}",
+                    file_location=f"/calls/{call_id}/channel1/chunk_{chunk_index:04d}.wav",
+                    final_transcript="",
+                    notes=None,
+                    status=(
+                        TaskStatusEnum.COMPLETED
+                        if call_id == "WORKED-CALL" and chunk_index == 0
+                        else TaskStatusEnum.NOT_STARTED
+                    ),
+                    speaker_gender=None,
+                    speaker_role=None,
+                    language="en",
+                    channel=None,
+                    duration_seconds=duration,
+                    custom_metadata={},
+                    original_row={"call_id": call_id},
+                    pii_annotations=[],
+                    alignment_words=[],
+                    assignee_id=seed_users["annotator"].id if call_id == "WORKED-CALL" else None,
+                    last_tagger_id=(
+                        seed_users["annotator"].id
+                        if call_id == "WORKED-CALL" and chunk_index == 0
+                        else None
+                    ),
+                )
+            )
+    db_session.commit()
+
+    response = client.post(
+        "/api/v1/tasks/bulk-call-split",
+        headers=auth_headers["admin"],
+        json={
+            "filters": {"search": "DURATION-SPLIT", "status": None, "assignee_id": None},
+            "assignee_ids": [seed_users["annotator"].id, seed_users["reviewer"].id],
+            "split_strategy": "duration_balance",
+            "call_id_column": "call_id",
+        },
+    )
+
+    assert response.status_code == 200, response.json()
+    payload = response.json()
+    assert payload["split_strategy"] == "duration_balance"
+    assert payload["matched_count"] == 8
+    assert payload["matched_call_count"] == 4
+    assert payload["assigned_call_count"] == 3
+    assert payload["updated_count"] == 6
+    assert payload["protected_call_count"] == 1
+    assert payload["protected_task_count"] == 2
+    assert payload["missing_duration_task_count"] == 0
+    assert payload["estimated_duration_task_count"] == 0
+    assert payload["assignments"] == [
+        {
+            "assignee_id": seed_users["annotator"].id,
+            "assignee_name": "Annotator",
+            "assignee_email": "annotator@test.com",
+            "call_count": 2,
+            "task_count": 4,
+            "duration_seconds": 400.0,
+        },
+        {
+            "assignee_id": seed_users["reviewer"].id,
+            "assignee_name": "Reviewer",
+            "assignee_email": "reviewer@test.com",
+            "call_count": 1,
+            "task_count": 2,
+            "duration_seconds": 600.0,
+        },
+    ]
+
+    refreshed_tasks = (
+        db_session.query(AnnotationTask)
+        .filter(AnnotationTask.external_id.like("DURATION-SPLIT-%"))
+        .order_by(AnnotationTask.external_id.asc())
+        .all()
+    )
+    assignee_by_call = {}
+    for task in refreshed_tasks:
+        assignee_by_call.setdefault(task.original_row["call_id"], set()).add(task.assignee_id)
+
+    assert assignee_by_call == {
+        "WORKED-CALL": {seed_users["annotator"].id},
+        "LONG-CALL": {seed_users["reviewer"].id},
+        "SHORT-CALL-1": {seed_users["annotator"].id},
+        "SHORT-CALL-2": {seed_users["annotator"].id},
+    }
 
 
 def test_start_endpoint_claims_and_marks_task_in_progress(client, auth_headers, sample_excel_bytes):

@@ -1,18 +1,23 @@
 import uuid
 import re
+import mimetypes
+import shutil
 import wave
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import UploadFile
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
-from app.models.enums import TaskStatusEnum, UploadJobStatusEnum
+from app.models.enums import TaskStatusEnum, TaskWorkflowTypeEnum, UploadJobStatusEnum
+from app.models.organization import Organization
+from app.models.task import AnnotationTask
 from app.models.user import User
 from app.repositories.task_repository import TaskRepository
 from app.repositories.upload_repository import UploadRepository
@@ -26,15 +31,23 @@ from app.schemas.upload import (
     ValidationGateResult,
 )
 from app.services.errors import ServiceError
+from app.services.organization_service import OrganizationService
 from app.storage.audio_resolver import AudioResolver
-from app.utils.excel import dataframe_preview, load_excel_as_dataframe, normalize_cell
+from app.utils.excel import (
+    SUPPORTED_TABULAR_SUFFIXES,
+    dataframe_preview,
+    load_tabular_file_as_dataframe,
+    normalize_cell,
+    write_call_id_window_subset,
+    write_row_window_subset,
+)
 
 settings = get_settings()
 ALLOWED_CORE_METADATA_FIELDS = {"speaker_gender", "speaker_role", "language", "channel", "duration_seconds"}
 AUDIO_VALIDATION_SAMPLE_SIZE = 12
 AUDIO_VALIDATION_FAIL_RATIO = 0.5
 MIN_ROWS_WITH_ANY_TRANSCRIPT_RATIO = 0.8
-SUPPORTED_AUDIO_EXTENSIONS = {".aac", ".flac", ".m4a", ".mp3", ".ogg", ".wav", ".webm"}
+SUPPORTED_AUDIO_EXTENSIONS = {".aac", ".flac", ".m4a", ".mp3", ".oga", ".ogg", ".opus", ".wav", ".webm"}
 GateStatus = Literal["pass", "warning", "fail"]
 
 
@@ -64,12 +77,12 @@ class UploadService:
         self.task_repo = TaskRepository(db)
         self.audio_resolver = AudioResolver()
 
-    def upload_excel(self, file: UploadFile, current_user: User) -> UploadFileResponse:
+    def upload_excel(self, file: UploadFile, current_user: User, organization: Organization) -> UploadFileResponse:
         if not file.filename:
             raise ServiceError("File name is required")
         suffix = Path(file.filename).suffix.lower()
-        if suffix not in {".xlsx", ".xls"}:
-            raise ServiceError("Only .xlsx/.xls files are supported", status_code=422)
+        if suffix not in SUPPORTED_TABULAR_SUFFIXES:
+            raise ServiceError("Only .csv/.xlsx/.xls/.parquet files are supported", status_code=422)
 
         content = file.file.read()
         if not content:
@@ -80,12 +93,14 @@ class UploadService:
         destination.write_bytes(content)
 
         upload_file = self.upload_repo.create_upload_file(
+            organization_id=organization.id,
             original_filename=file.filename,
             stored_path=str(destination),
             content_type=file.content_type,
             uploaded_by_id=current_user.id,
         )
         upload_job = self.upload_repo.create_upload_job(
+            organization_id=organization.id,
             upload_file_id=upload_file.id,
             created_by_id=current_user.id,
         )
@@ -93,12 +108,113 @@ class UploadService:
         return UploadFileResponse(
             id=upload_file.id,
             upload_job_id=upload_job.id,
+            organization_id=organization.id,
             filename=upload_file.original_filename,
             status=upload_job.status,
         )
 
-    def preview_upload(self, upload_job_id: str) -> PreviewResponse:
-        job = self.upload_repo.get_upload_job(upload_job_id)
+    def import_source_file_from_path(
+        self,
+        *,
+        source_path: str,
+        current_user: User,
+        organization: Organization,
+        call_id_limit: int | None = None,
+        call_id_offset: int = 0,
+        call_id_column: str = "call_id",
+        start_after_call_id: str | None = None,
+        skip_existing_call_ids: bool = False,
+        row_limit: int | None = None,
+        row_offset: int = 0,
+    ) -> UploadFileResponse:
+        if call_id_limit and row_limit:
+            raise ServiceError("Use either a call ID limit or a row limit, not both", status_code=422)
+        if skip_existing_call_ids and not call_id_limit:
+            raise ServiceError("Skipping already imported call IDs requires a call ID limit", status_code=422)
+        if skip_existing_call_ids and (call_id_offset or start_after_call_id):
+            raise ServiceError("Use next-new call IDs without a manual offset or start-after value", status_code=422)
+
+        resolved_source = self._resolve_allowed_source_path(source_path)
+        suffix = resolved_source.suffix.lower()
+        if suffix not in SUPPORTED_TABULAR_SUFFIXES:
+            raise ServiceError("Only .csv/.xlsx/.xls/.parquet source files are supported", status_code=422)
+
+        should_filter = bool(call_id_limit or row_limit)
+        stored_suffix = ".xlsx" if suffix == ".xls" and should_filter else suffix
+        stored_name = f"{uuid.uuid4()}{stored_suffix}"
+        destination = settings.upload_path / stored_name
+        if call_id_limit:
+            excluded_call_ids = None
+            if skip_existing_call_ids:
+                try:
+                    excluded_call_ids = self._existing_call_ids_for_organization(
+                        organization_id=organization.id,
+                        call_id_column=call_id_column,
+                    )
+                except Exception as exc:
+                    raise ServiceError(
+                        "Unable to check previously imported call IDs for this organization",
+                        status_code=422,
+                    ) from exc
+            try:
+                copied_rows = write_call_id_window_subset(
+                    resolved_source,
+                    destination,
+                    call_id_column=call_id_column,
+                    limit=call_id_limit,
+                    offset=call_id_offset,
+                    start_after_call_id=start_after_call_id,
+                    excluded_call_ids=excluded_call_ids,
+                )
+            except (RuntimeError, ValueError) as exc:
+                raise ServiceError(str(exc), status_code=422) from exc
+            except Exception as exc:
+                raise ServiceError("Unable to filter source file by call ID batch", status_code=422) from exc
+            if copied_rows <= 0:
+                raise ServiceError("No rows matched the requested call ID batch", status_code=422)
+        elif row_limit:
+            try:
+                copied_rows = write_row_window_subset(
+                    resolved_source,
+                    destination,
+                    limit=row_limit,
+                    offset=row_offset,
+                )
+            except RuntimeError as exc:
+                raise ServiceError(str(exc), status_code=422) from exc
+            except Exception as exc:
+                raise ServiceError("Unable to filter source file by row batch", status_code=422) from exc
+            if copied_rows <= 0:
+                raise ServiceError("No rows matched the requested row batch", status_code=422)
+        else:
+            try:
+                shutil.copy2(resolved_source, destination)
+            except OSError as exc:
+                raise ServiceError("Unable to copy source file into managed upload storage", status_code=422) from exc
+
+        upload_file = self.upload_repo.create_upload_file(
+            organization_id=organization.id,
+            original_filename=resolved_source.name,
+            stored_path=str(destination),
+            content_type=mimetypes.guess_type(str(destination))[0],
+            uploaded_by_id=current_user.id,
+        )
+        upload_job = self.upload_repo.create_upload_job(
+            organization_id=organization.id,
+            upload_file_id=upload_file.id,
+            created_by_id=current_user.id,
+        )
+        self.db.commit()
+        return UploadFileResponse(
+            id=upload_file.id,
+            upload_job_id=upload_job.id,
+            organization_id=organization.id,
+            filename=upload_file.original_filename,
+            status=upload_job.status,
+        )
+
+    def preview_upload(self, upload_job_id: str, *, organization: Organization) -> PreviewResponse:
+        job = self.upload_repo.get_upload_job(upload_job_id, organization_id=organization.id)
         if not job:
             raise ServiceError("Upload job not found", status_code=404)
         df = self._load_job_dataframe(job)
@@ -107,6 +223,7 @@ class UploadService:
         self.db.commit()
         return PreviewResponse(
             upload_job_id=upload_job_id,
+            organization_id=organization.id,
             columns=columns,
             sample_rows=sample_rows,
             row_count=row_count,
@@ -116,10 +233,13 @@ class UploadService:
         self,
         upload_job_id: str,
         mapping: ColumnMappingRequest,
+        *,
+        organization: Organization,
     ) -> UploadValidationResult:
-        job = self.upload_repo.get_upload_job(upload_job_id)
+        job = self.upload_repo.get_upload_job(upload_job_id, organization_id=organization.id)
         if not job:
             raise ServiceError("Upload job not found", status_code=404)
+        self._validate_mapping_features(mapping, organization)
         df = self._load_job_dataframe(job)
         validation = self._validate_dataframe(df, mapping)
 
@@ -140,6 +260,7 @@ class UploadService:
         self.db.commit()
         return UploadValidationResult(
             upload_job_id=upload_job_id,
+            organization_id=organization.id,
             status=status,
             valid_rows=len(validation.valid_row_indexes),
             invalid_rows=len({error["row_number"] for error in validation.errors}),
@@ -151,14 +272,21 @@ class UploadService:
             errors=[RowValidationError(**error) for error in validation.errors],
         )
 
-    def import_upload(self, upload_job_id: str, mapping: ColumnMappingRequest | None = None) -> UploadImportResult:
-        job = self.upload_repo.get_upload_job(upload_job_id)
+    def import_upload(
+        self,
+        upload_job_id: str,
+        mapping: ColumnMappingRequest | None = None,
+        *,
+        organization: Organization,
+    ) -> UploadImportResult:
+        job = self.upload_repo.get_upload_job(upload_job_id, organization_id=organization.id)
         if not job:
             raise ServiceError("Upload job not found", status_code=404)
         if not mapping:
             if not job.mapping_json:
                 raise ServiceError("Mapping is required before import", status_code=422)
             mapping = ColumnMappingRequest.model_validate(job.mapping_json)
+        self._validate_mapping_features(mapping, organization)
 
         df = self._load_job_dataframe(job)
         validation = self._validate_dataframe(df, mapping)
@@ -197,6 +325,9 @@ class UploadService:
         all_errors = list(validation.errors)
         imported = 0
         skipped = 0
+        questionnaire_info = None
+        if mapping.workflow_type == TaskWorkflowTypeEnum.AUDIO_COMPARISON:
+            questionnaire_info = OrganizationService(self.db).active_questionnaire_snapshot(organization.id)
 
         self.upload_repo.clear_job_errors(upload_job_id)
 
@@ -205,7 +336,15 @@ class UploadService:
             row_number = idx + 2
             try:
                 with self.db.begin_nested():
-                    self._import_single_row(upload_job_id, row, mapping, actor_user_id=job.created_by_id)
+                    self._import_single_row(
+                        upload_job_id,
+                        row,
+                        mapping,
+                        actor_user_id=job.created_by_id,
+                        organization_id=job.organization_id,
+                        metadata_enabled=organization.metadata_enabled,
+                        questionnaire_info=questionnaire_info,
+                    )
                 imported += 1
             except IntegrityError:
                 skipped += 1
@@ -241,13 +380,14 @@ class UploadService:
         self.db.commit()
         return UploadImportResult(
             upload_job_id=upload_job_id,
+            organization_id=organization.id,
             imported_tasks=imported,
             skipped_rows=len({error["row_number"] for error in all_errors}),
             status=status,
         )
 
-    def list_upload_errors(self, upload_job_id: str) -> list[RowValidationError]:
-        job = self.upload_repo.get_upload_job(upload_job_id)
+    def list_upload_errors(self, upload_job_id: str, *, organization: Organization) -> list[RowValidationError]:
+        job = self.upload_repo.get_upload_job(upload_job_id, organization_id=organization.id)
         if not job:
             raise ServiceError("Upload job not found", status_code=404)
         errors = self.upload_repo.list_job_errors(upload_job_id)
@@ -256,16 +396,68 @@ class UploadService:
     def _load_job_dataframe(self, job) -> Any:
         file_path = Path(job.upload_file.stored_path)
         try:
-            return load_excel_as_dataframe(file_path.read_bytes(), file_path.suffix.lower())
+            return load_tabular_file_as_dataframe(file_path)
+        except ImportError as exc:
+            if file_path.suffix.lower() == ".parquet":
+                raise ServiceError("Parquet support requires pyarrow to be installed", status_code=422) from exc
+            raise ServiceError("Unable to read source file", status_code=422) from exc
         except Exception as exc:
-            raise ServiceError("Unable to read Excel file", status_code=422) from exc
+            raise ServiceError("Unable to read source file", status_code=422) from exc
+
+    def _resolve_allowed_source_path(self, raw_path: str) -> Path:
+        roots = [root.resolve() for root in settings.task_manifest_import_root_list]
+        if not roots:
+            raise ServiceError("No task manifest import roots are configured", status_code=422)
+
+        try:
+            requested = Path(raw_path).expanduser()
+            if not requested.is_absolute():
+                raise ServiceError("Source file path must be absolute", status_code=422)
+            resolved = requested.resolve(strict=True)
+        except ServiceError:
+            raise
+        except OSError as exc:
+            raise ServiceError("Source file was not found", status_code=404) from exc
+
+        if not resolved.is_file():
+            raise ServiceError("Source path must point to a file", status_code=422)
+
+        if not any(resolved == root or root in resolved.parents for root in roots):
+            raise ServiceError(
+                "Source file path is outside the configured task manifest import roots",
+                status_code=403,
+                extra={"allowed_roots": [str(root) for root in roots]},
+            )
+
+        return resolved
+
+    def _existing_call_ids_for_organization(self, *, organization_id: str, call_id_column: str) -> set[str]:
+        existing_call_ids: set[str] = set()
+        rows = self.db.execute(
+            select(AnnotationTask.original_row).where(AnnotationTask.organization_id == organization_id)
+        ).scalars()
+        for original_row in rows:
+            if not isinstance(original_row, dict):
+                continue
+            raw_value = original_row.get(call_id_column)
+            try:
+                value = str(normalize_cell(raw_value)).strip()
+            except Exception:
+                continue
+            if value:
+                existing_call_ids.add(value)
+        return existing_call_ids
 
     def _validate_dataframe(self, df, mapping: ColumnMappingRequest) -> ValidationArtifacts:
         columns = set(str(col) for col in df.columns.tolist())
         missing_columns = []
 
+        is_audio_comparison = mapping.workflow_type == TaskWorkflowTypeEnum.AUDIO_COMPARISON
         required_columns = [mapping.id_column, mapping.file_location_column]
-        required_columns.extend([item.column_name for item in mapping.transcript_columns])
+        if is_audio_comparison and mapping.comparison_audio_column:
+            required_columns.append(mapping.comparison_audio_column)
+        if not is_audio_comparison:
+            required_columns.extend([item.column_name for item in mapping.transcript_columns])
         optional_columns = [
             mapping.final_transcript_column,
             mapping.notes_column,
@@ -291,7 +483,7 @@ class UploadService:
                 extra={"invalid_fields": sorted(invalid_core)},
             )
 
-        transcript_sources = [item.source_key for item in mapping.transcript_columns]
+        transcript_sources = [] if is_audio_comparison else [item.source_key for item in mapping.transcript_columns]
         mapped_columns = set(required_columns)
         mapped_columns.update(c for c in optional_columns if c)
 
@@ -326,12 +518,22 @@ class UploadService:
 
             external_id = str(normalize_cell(row_obj.get(mapping.id_column, ""))).strip()
             file_location = str(normalize_cell(row_obj.get(mapping.file_location_column, ""))).strip()
+            comparison_audio_location = (
+                str(normalize_cell(row_obj.get(mapping.comparison_audio_column, ""))).strip()
+                if mapping.comparison_audio_column
+                else ""
+            )
             if not external_id:
                 row_errors.append(("id", "ID is required", ""))
             if not file_location:
                 row_errors.append(("file_location", "file_location is required", ""))
             else:
                 audio_locations_for_sampling.append(file_location)
+            if is_audio_comparison:
+                if not comparison_audio_location:
+                    row_errors.append(("comparison_audio_location", "masked/comparison audio location is required", ""))
+                else:
+                    audio_locations_for_sampling.append(comparison_audio_location)
             if external_id:
                 if external_id in seen_ids:
                     duplicate_id_count += 1
@@ -344,16 +546,17 @@ class UploadService:
                 if final_transcript_value:
                     rows_with_final_transcript += 1
 
-            transcript_values = []
-            for transcript_map in mapping.transcript_columns:
-                value = str(normalize_cell(row_obj.get(transcript_map.column_name, ""))).strip()
-                transcript_values.append(value)
-                if value:
-                    non_empty_transcript_by_source[transcript_map.source_key] += 1
-            if any(transcript_values):
-                rows_with_any_transcript += 1
-            else:
-                row_errors.append(("transcript", "At least one transcript value is required", ""))
+            if not is_audio_comparison:
+                transcript_values = []
+                for transcript_map in mapping.transcript_columns:
+                    value = str(normalize_cell(row_obj.get(transcript_map.column_name, ""))).strip()
+                    transcript_values.append(value)
+                    if value:
+                        non_empty_transcript_by_source[transcript_map.source_key] += 1
+                if any(transcript_values):
+                    rows_with_any_transcript += 1
+                else:
+                    row_errors.append(("transcript", "At least one transcript value is required", ""))
 
             if mapping.status_column:
                 raw_status = str(normalize_cell(row_obj.get(mapping.status_column, ""))).strip()
@@ -412,6 +615,13 @@ class UploadService:
             import_allowed=import_allowed,
         )
 
+    def _validate_mapping_features(self, mapping: ColumnMappingRequest, organization: Organization) -> None:
+        uses_metadata = bool(mapping.core_metadata_columns) or bool(mapping.custom_metadata_columns)
+        if uses_metadata and not organization.metadata_enabled:
+            raise ServiceError("Metadata import is disabled for this organization", status_code=403)
+        if mapping.workflow_type == TaskWorkflowTypeEnum.AUDIO_COMPARISON:
+            OrganizationService(self.db).active_questionnaire_snapshot(organization.id)
+
     def _evaluate_quick_validation_gates(
         self,
         *,
@@ -426,6 +636,20 @@ class UploadService:
         duration_samples: list[tuple[str, Decimal]],
     ) -> list[QuickValidationGate]:
         gates: list[QuickValidationGate] = []
+        if mapping.workflow_type == TaskWorkflowTypeEnum.AUDIO_COMPARISON:
+            gates.append(self._evaluate_duplicate_id_gate(row_count, duplicate_id_count))
+            gates.append(
+                QuickValidationGate(
+                    gate_key="audio_comparison_questionnaire",
+                    status="pass",
+                    message="Active organization questionnaire is configured for audio comparison.",
+                    checked_count=1,
+                    failed_count=0,
+                )
+            )
+            gates.append(self._evaluate_audio_extension_gate(audio_locations))
+            gates.append(self._evaluate_audio_location_gate(audio_locations))
+            return gates
 
         empty_sources = [
             transcript_map.source_key
@@ -700,9 +924,18 @@ class UploadService:
         row: dict[str, Any],
         mapping: ColumnMappingRequest,
         actor_user_id: str,
+        organization_id: str,
+        metadata_enabled: bool,
+        questionnaire_info: tuple[Any, dict] | None = None,
     ) -> None:
         external_id = str(normalize_cell(row.get(mapping.id_column, ""))).strip()
         file_location = str(normalize_cell(row.get(mapping.file_location_column, ""))).strip()
+        is_audio_comparison = mapping.workflow_type == TaskWorkflowTypeEnum.AUDIO_COMPARISON
+        comparison_audio_location = (
+            str(normalize_cell(row.get(mapping.comparison_audio_column, ""))).strip()
+            if mapping.comparison_audio_column
+            else None
+        )
 
         status = TaskStatusEnum.NOT_STARTED
         if mapping.status_column:
@@ -722,6 +955,8 @@ class UploadService:
             mapping.file_location_column,
             *[item.column_name for item in mapping.transcript_columns],
         }
+        if mapping.comparison_audio_column:
+            mapped_columns.add(mapping.comparison_audio_column)
         optional = [
             mapping.final_transcript_column,
             mapping.notes_column,
@@ -731,7 +966,9 @@ class UploadService:
         mapped_columns.update(c for c in optional if c)
 
         custom_columns = mapping.custom_metadata_columns
-        if custom_columns is None:
+        if not metadata_enabled:
+            custom_columns = []
+        elif custom_columns is None:
             custom_columns = [str(k) for k in row.keys() if str(k) not in mapped_columns]
 
         custom_metadata = {
@@ -740,14 +977,26 @@ class UploadService:
             if str(normalize_cell(row.get(column))).strip() != ""
         }
         original_row = {str(k): normalize_cell(v) for k, v in row.items()}
+        questionnaire = None
+        questionnaire_snapshot: dict[str, Any] | None = None
+        if is_audio_comparison:
+            if not questionnaire_info:
+                raise ServiceError("Active audio comparison questionnaire is required for this organization")
+            questionnaire, questionnaire_snapshot = questionnaire_info
 
         task = self.task_repo.create_task(
+            organization_id=organization_id,
             upload_job_id=upload_job_id,
             external_id=external_id,
             file_location=file_location,
+            workflow_type=mapping.workflow_type,
+            comparison_audio_location=comparison_audio_location,
+            questionnaire_id=questionnaire.id if questionnaire else None,
+            questionnaire_snapshot=questionnaire_snapshot or {},
+            questionnaire_answers={},
             final_transcript=(
                 str(normalize_cell(row.get(mapping.final_transcript_column))).strip()
-                if mapping.final_transcript_column
+                if mapping.final_transcript_column and not is_audio_comparison
                 else ""
             ),
             notes=(
@@ -779,6 +1028,16 @@ class UploadService:
             original_row=original_row,
         )
 
+        if is_audio_comparison:
+            self.task_repo.add_status_history(
+                task_id=task.id,
+                old_status=None,
+                new_status=task.status,
+                changed_by_id=actor_user_id,
+                comment="Audio comparison task imported from manifest",
+            )
+            return
+
         variants = []
         for transcript_map in mapping.transcript_columns:
             transcript_text = str(normalize_cell(row.get(transcript_map.column_name, ""))).strip()
@@ -799,5 +1058,5 @@ class UploadService:
             old_status=None,
             new_status=task.status,
             changed_by_id=actor_user_id,
-            comment="Task imported from Excel",
+            comment="Task imported from manifest",
         )

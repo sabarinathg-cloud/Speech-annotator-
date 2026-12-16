@@ -4,9 +4,8 @@ import secrets
 import shutil
 import uuid
 import zipfile
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
-from io import BytesIO
 from pathlib import Path
 from typing import BinaryIO, Iterable
 from urllib.parse import quote
@@ -14,7 +13,7 @@ from urllib.parse import quote
 import pandas as pd
 from fastapi import UploadFile
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session, selectinload
 
 from app.core.config import get_settings
 from app.core.security import get_password_hash
@@ -26,16 +25,22 @@ from app.models.enums import (
     RoleEnum,
 )
 from app.models.hiring import HiringAssessment, HiringAssessmentItem, HiringAssignment, HiringSubmission
+from app.models.organization import Organization
 from app.models.security import SecurityAuditEvent
 from app.models.user import User
 from app.schemas.hiring import (
     HiringAdminAssignmentReviewResponse,
+    HiringAudioBucketListResponse,
+    HiringAudioBucketResponse,
+    HiringAssessmentDeleteResponse,
     HiringAssessmentDetailResponse,
+    HiringDeepgramReferenceResult,
     HiringAssessmentItemReferenceUpdateRequest,
     HiringAssessmentItemResponse,
     HiringAssessmentListResponse,
     HiringAssessmentSummaryResponse,
     HiringAssignmentAccessUpdateRequest,
+    HiringAssignmentDeleteResponse,
     HiringAssignmentInviteResponse,
     HiringAssignmentListResponse,
     HiringAssignmentSummaryResponse,
@@ -56,19 +61,22 @@ from app.schemas.hiring import (
     HiringTranscriptSubstitution,
     HiringPIIComparisonMismatch,
 )
+from app.services.deepgram_transcription_service import DeepgramTranscriptionService
 from app.schemas.task import PIIAnnotation
 from app.services.errors import ServiceError
+from app.services.organization_service import OrganizationService
 from app.services.security_audit_service import SecurityAuditService
-from app.services.text_validation import find_invalid_annotation_text
 from app.storage.audio_resolver import AudioResolver
 from app.utils.excel import load_excel_as_dataframe, normalize_cell
 
 settings = get_settings()
 SUPPORTED_HIRING_AUDIO_EXTENSIONS = {".wav"}
+HIRING_FOLDER_IMPORT_COMMIT_BATCH_SIZE = 50
+HIRING_FOLDER_IMPORT_MAX_MESSAGES = 25
 
 
 def _now() -> datetime:
-    return datetime.now(UTC)
+    return datetime.now(timezone.utc)
 
 
 def _safe_decimal(value: float | None) -> Decimal | None:
@@ -82,7 +90,7 @@ def _score_to_float(value: Decimal | None) -> float | None:
 
 
 def _as_utc(value: datetime) -> datetime:
-    return value if value.tzinfo else value.replace(tzinfo=UTC)
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
 class HiringService:
@@ -90,11 +98,12 @@ class HiringService:
         self.db = db
         self.audio_resolver = AudioResolver()
 
-    def list_assessments(self) -> HiringAssessmentListResponse:
+    def list_assessments(self, *, organization_id: str) -> HiringAssessmentListResponse:
         assessments = list(
             self.db.execute(
                 select(HiringAssessment)
-                .options(joinedload(HiringAssessment.items), joinedload(HiringAssessment.assignments))
+                .options(selectinload(HiringAssessment.items), selectinload(HiringAssessment.assignments))
+                .where(HiringAssessment.organization_id == organization_id)
                 .order_by(HiringAssessment.created_at.desc())
             )
             .unique()
@@ -116,8 +125,15 @@ class HiringService:
         pii_label_keys: list[str],
         rubric_schema: list[HiringRubricField],
         actor: User,
+        organization: Organization,
     ) -> HiringAssessmentDetailResponse:
+        self._guard_assessment_features(
+            organization,
+            metadata_schema=metadata_schema,
+            pii_label_keys=pii_label_keys,
+        )
         assessment = HiringAssessment(
+            organization_id=organization.id,
             title=title.strip(),
             instructions=instructions or "",
             due_date=due_date or (_as_utc(due_at).date() if due_at else None),
@@ -132,7 +148,7 @@ class HiringService:
         self.db.add(assessment)
         self.db.commit()
         self.db.refresh(assessment)
-        return self.get_assessment(assessment.id)
+        return self.get_assessment(assessment.id, organization_id=organization.id)
 
     def update_assessment(
         self,
@@ -140,8 +156,24 @@ class HiringService:
         assessment_id: str,
         payload,
         provided_fields: set[str],
+        organization: Organization,
     ) -> HiringAssessmentDetailResponse:
-        assessment = self._get_assessment_or_404(assessment_id)
+        assessment = self._get_assessment_or_404(assessment_id, organization_id=organization.id)
+        if "metadata_schema" in provided_fields and payload.metadata_schema is not None:
+            self._guard_assessment_features(
+                organization,
+                metadata_schema=payload.metadata_schema,
+                pii_label_keys=assessment.pii_label_keys or [],
+            )
+        if "pii_label_keys" in provided_fields and payload.pii_label_keys is not None:
+            self._guard_assessment_features(
+                organization,
+                metadata_schema=[
+                    HiringMetadataField.model_validate(field)
+                    for field in (assessment.metadata_schema or [])
+                ],
+                pii_label_keys=payload.pii_label_keys,
+            )
         if "title" in provided_fields and payload.title is not None:
             assessment.title = payload.title.strip()
         if "instructions" in provided_fields:
@@ -165,7 +197,34 @@ class HiringService:
         if "rubric_schema" in provided_fields and payload.rubric_schema is not None:
             assessment.rubric_schema = [field.model_dump() for field in payload.rubric_schema]
         self.db.commit()
-        return self.get_assessment(assessment.id)
+        return self.get_assessment(assessment.id, organization_id=organization.id)
+
+    def delete_assessment(self, *, assessment_id: str, actor: User, organization_id: str) -> HiringAssessmentDeleteResponse:
+        assessment = self._get_assessment_or_404(assessment_id, organization_id=organization_id)
+        deleted_items = len(assessment.items or [])
+        deleted_assignments = len(assessment.assignments or [])
+        stored_paths = [Path(item.stored_path) for item in (assessment.items or []) if item.stored_path]
+        SecurityAuditService(self.db).log_event(
+            action="DELETE_HIRING_ASSESSMENT",
+            actor=actor,
+            resource_type="hiring_assessment",
+            resource_id=assessment.id,
+            metadata={
+                "assessment_title": assessment.title,
+                "deleted_items": deleted_items,
+                "deleted_assignments": deleted_assignments,
+            },
+            organization_id=assessment.organization_id,
+            commit=False,
+        )
+        self.db.delete(assessment)
+        self.db.commit()
+        self._remove_managed_audio_files(stored_paths)
+        return HiringAssessmentDeleteResponse(
+            deleted_assessment_id=assessment_id,
+            deleted_items=deleted_items,
+            deleted_assignments=deleted_assignments,
+        )
 
     def update_item_reference(
         self,
@@ -174,8 +233,9 @@ class HiringService:
         item_id: str,
         payload: HiringAssessmentItemReferenceUpdateRequest,
         actor: User,
+        organization_id: str,
     ) -> HiringAssessmentDetailResponse:
-        assessment = self._get_assessment_or_404(assessment_id)
+        assessment = self._get_assessment_or_404(assessment_id, organization_id=organization_id)
         item = next((candidate for candidate in assessment.items if candidate.id == item_id), None)
         if not item:
             raise ServiceError("Hiring assessment item not found", status_code=404)
@@ -194,20 +254,99 @@ class HiringService:
                 "reference_transcript_set": bool(item.reference_transcript),
                 "reference_pii_count": len(item.reference_pii_entries or []),
             },
+            organization_id=assessment.organization_id,
             commit=False,
         )
         self.db.commit()
-        return self.get_assessment(assessment.id)
+        return self.get_assessment(assessment.id, organization_id=organization_id)
 
-    def get_assessment(self, assessment_id: str) -> HiringAssessmentDetailResponse:
-        assessment = self._get_assessment_or_404(assessment_id)
+    def generate_deepgram_reference_transcripts(
+        self,
+        *,
+        assessment_id: str,
+        overwrite_existing: bool,
+        organization_id: str | None = None,
+        actor: User | None = None,
+    ) -> HiringDeepgramReferenceResult:
+        assessment = self._get_assessment_or_404(assessment_id, organization_id=organization_id)
+        total_items = len(assessment.items or [])
+        candidates = [
+            item
+            for item in self._sorted_items(assessment.items or [])
+            if overwrite_existing or not (item.reference_transcript or "").strip()
+        ]
+        max_files = max(1, settings.hiring_deepgram_reference_max_files)
+        if len(candidates) > max_files:
+            raise ServiceError(
+                f"Deepgram reference generation has {len(candidates)} files. Run at most {max_files} files at a time.",
+                status_code=422,
+                extra={"file_count": len(candidates), "max_files": max_files},
+            )
+
+        transcriber = DeepgramTranscriptionService()
+        processed = 0
+        transcribed = 0
+        errors: list[str] = []
+        for item in candidates:
+            processed += 1
+            try:
+                transcript = transcriber.transcribe_wav(Path(item.stored_path))
+            except ServiceError as exc:
+                self._append_import_message(errors, f"{item.original_filename}: {exc.message}")
+                continue
+            if not transcript.transcript:
+                self._append_import_message(errors, f"{item.original_filename}: Deepgram returned an empty transcript")
+                continue
+
+            item.reference_transcript = transcript.transcript
+            item.reference_metadata = {
+                **(item.reference_metadata or {}),
+                "deepgram": {
+                    "model": transcript.model,
+                    "confidence": transcript.confidence,
+                    "request_id": transcript.request_id,
+                    "generated_at": _now().isoformat(),
+                    "source": "deepgram",
+                },
+            }
+            transcribed += 1
+            if transcribed % HIRING_FOLDER_IMPORT_COMMIT_BATCH_SIZE == 0:
+                self.db.flush()
+
+        if actor:
+            SecurityAuditService(self.db).log_event(
+                action="GENERATE_HIRING_DEEPGRAM_REFERENCES",
+                actor=actor,
+                resource_type="hiring_assessment",
+                resource_id=assessment.id,
+                metadata={
+                    "assessment_title": assessment.title,
+                    "processed_items": processed,
+                    "transcribed_items": transcribed,
+                    "skipped_items": total_items - transcribed,
+                    "overwrite_existing": overwrite_existing,
+                },
+                organization_id=assessment.organization_id,
+                commit=False,
+            )
+        self.db.commit()
+        return HiringDeepgramReferenceResult(
+            assessment_id=assessment.id,
+            processed_items=processed,
+            transcribed_items=transcribed,
+            skipped_items=total_items - transcribed,
+            errors=errors,
+        )
+
+    def get_assessment(self, assessment_id: str, *, organization_id: str) -> HiringAssessmentDetailResponse:
+        assessment = self._get_assessment_or_404(assessment_id, organization_id=organization_id)
         return HiringAssessmentDetailResponse(
             **self._assessment_summary(assessment).model_dump(),
             items=[self._item_response(item, include_reference=True) for item in self._sorted_items(assessment.items)],
         )
 
-    def import_uploaded_audio(self, *, assessment_id: str, files: list[UploadFile]) -> HiringImportResponse:
-        assessment = self._get_assessment_or_404(assessment_id)
+    def import_uploaded_audio(self, *, assessment_id: str, files: list[UploadFile], organization_id: str) -> HiringImportResponse:
+        assessment = self._get_assessment_or_404(assessment_id, organization_id=organization_id)
         imported = 0
         errors: list[str] = []
         for upload in files:
@@ -231,24 +370,51 @@ class HiringService:
         self.db.commit()
         return HiringImportResponse(imported_items=imported, skipped_items=len(errors), errors=errors)
 
-    def import_folder(self, *, assessment_id: str, folder_path: str, recursive: bool) -> HiringImportResponse:
-        assessment = self._get_assessment_or_404(assessment_id)
-        imported = self._import_folder_items(assessment=assessment, folder_path=folder_path, recursive=recursive)
-        self.db.commit()
-        return HiringImportResponse(imported_items=imported)
+    def import_folder(self, *, assessment_id: str, folder_path: str, recursive: bool, organization_id: str) -> HiringImportResponse:
+        assessment = self._get_assessment_or_404(assessment_id, organization_id=organization_id)
+        return self._import_folder_items(assessment=assessment, folder_path=folder_path, recursive=recursive)
 
-    def import_assignment_folder(self, *, assignment_id: str, folder_path: str, recursive: bool) -> HiringImportResponse:
-        assignment = self._get_assignment_or_404(assignment_id)
+    def list_audio_buckets(self, *, root_path: str, recursive: bool) -> HiringAudioBucketListResponse:
+        root = self._resolve_allowed_import_path(root_path)
+        if not root.is_dir():
+            raise ServiceError("Hiring audio bucket root not found", status_code=404)
+        try:
+            directories = sorted(
+                [path for path in root.iterdir() if path.is_dir() and not path.name.startswith(".")],
+                key=lambda path: path.name.lower(),
+            )
+        except OSError as exc:
+            raise ServiceError(
+                "Unable to read hiring audio bucket root. Check backend filesystem permissions.",
+                status_code=403,
+            ) from exc
+        buckets = [
+            HiringAudioBucketResponse(
+                name=directory.name,
+                path=str(directory.resolve(strict=True)),
+                wav_count=self._count_wav_files(directory, recursive=recursive),
+            )
+            for directory in directories
+        ]
+        return HiringAudioBucketListResponse(root_path=str(root), buckets=buckets)
+
+    def import_assignment_folder(
+        self,
+        *,
+        assignment_id: str,
+        folder_path: str,
+        recursive: bool,
+        organization_id: str,
+    ) -> HiringImportResponse:
+        assignment = self._get_assignment_or_404(assignment_id, organization_id=organization_id)
         if assignment.status in {HiringAssignmentStatusEnum.SUBMITTED, HiringAssignmentStatusEnum.EVALUATED}:
             raise ServiceError("Submitted hiring assignments cannot receive new audio", status_code=409)
-        imported = self._import_folder_items(
+        return self._import_folder_items(
             assessment=assignment.assessment,
             folder_path=folder_path,
             recursive=recursive,
             assignment=assignment,
         )
-        self.db.commit()
-        return HiringImportResponse(imported_items=imported)
 
     def _import_folder_items(
         self,
@@ -257,40 +423,67 @@ class HiringService:
         folder_path: str,
         recursive: bool,
         assignment: HiringAssignment | None = None,
-    ) -> int:
+    ) -> HiringImportResponse:
         folder = self._resolve_allowed_import_path(folder_path)
         if not folder.is_dir():
             raise ServiceError("Hiring audio folder not found", status_code=404)
 
-        iterator = folder.rglob("*") if recursive else folder.iterdir()
-        files = [path for path in iterator if path.is_file() and not path.name.startswith(".")]
-        unsupported = [str(path) for path in files if path.suffix.lower() not in SUPPORTED_HIRING_AUDIO_EXTENSIONS]
-        if unsupported:
-            raise ServiceError(
-                "Folder import only supports WAV files",
-                status_code=422,
-                extra={"unsupported_files": unsupported[:25]},
-            )
+        files, skipped, errors = self._scan_hiring_folder(folder, recursive=recursive)
         if not files:
             raise ServiceError("No WAV files found in hiring audio folder", status_code=422)
 
         imported = 0
+        existing_sources = self._existing_folder_import_sources(assessment, assignment=assignment)
+        next_sort_order = self._next_item_sort_order(assessment, assignment=assignment)
+        import_candidates: list[tuple[Path, Path, str]] = []
+        total_import_bytes = 0
         for path in sorted(files, key=lambda item: str(item)):
-            resolved = self._resolve_allowed_import_path(str(path))
-            with resolved.open("rb") as source_file:
-                item = self._create_item_from_fileobj(
-                    assessment=assessment,
-                    source=str(resolved),
-                    filename=resolved.name,
-                    fileobj=source_file,
-                    assignment=assignment,
-                )
-                self._attach_imported_item_to_assignments(assessment=assessment, item=item, assignment=assignment)
+            try:
+                resolved = self._resolve_allowed_import_path(str(path))
+                resolved_source = str(resolved)
+                if resolved_source in existing_sources:
+                    skipped += 1
+                    self._append_import_message(errors, f"Skipped duplicate WAV: {path.name}")
+                    continue
+                total_import_bytes += resolved.stat().st_size
+                import_candidates.append((path, resolved, resolved_source))
+            except OSError as exc:
+                raise ServiceError(
+                    f"Unable to read WAV file {path.name}. Check backend filesystem permissions.",
+                    status_code=403,
+                ) from exc
+        self._ensure_import_can_be_stored(
+            file_count=len(import_candidates),
+            total_bytes=total_import_bytes,
+        )
+        for path, resolved, resolved_source in import_candidates:
+            try:
+                with resolved.open("rb") as source_file:
+                    item = self._create_item_from_fileobj(
+                        assessment=assessment,
+                        source=resolved_source,
+                        filename=resolved.name,
+                        fileobj=source_file,
+                        assignment=assignment,
+                        sort_order=next_sort_order,
+                    )
+                    self._attach_imported_item_to_assignments(assessment=assessment, item=item, assignment=assignment)
+                    existing_sources.add(resolved_source)
+                    next_sort_order += 1
+            except OSError as exc:
+                self.db.rollback()
+                raise ServiceError(
+                    f"Unable to read WAV file {path.name}. Check backend filesystem permissions.",
+                    status_code=403,
+                ) from exc
             imported += 1
-        return imported
+            if imported % HIRING_FOLDER_IMPORT_COMMIT_BATCH_SIZE == 0:
+                self.db.commit()
+        self.db.commit()
+        return HiringImportResponse(imported_items=imported, skipped_items=skipped, errors=errors)
 
-    def import_manifest(self, *, assessment_id: str, file: UploadFile) -> HiringImportResponse:
-        assessment = self._get_assessment_or_404(assessment_id)
+    def import_manifest(self, *, assessment_id: str, file: UploadFile, organization_id: str) -> HiringImportResponse:
+        assessment = self._get_assessment_or_404(assessment_id, organization_id=organization_id)
         filename = file.filename or ""
         suffix = Path(filename).suffix.lower()
         if suffix not in {".xlsx", ".xls"}:
@@ -329,15 +522,19 @@ class HiringService:
         assessment_id: str,
         candidate_ids: list[str],
         actor: User,
+        organization_id: str,
     ) -> HiringAssignmentListResponse:
-        assessment = self._get_assessment_or_404(assessment_id)
+        assessment = self._get_assessment_or_404(assessment_id, organization_id=organization_id)
         created_or_existing: list[HiringAssignment] = []
+        organization_service = OrganizationService(self.db)
         for candidate_id in candidate_ids:
             candidate = self.db.get(User, candidate_id)
             if not candidate or not candidate.is_active:
                 raise ServiceError("Candidate user not found", status_code=404)
             if candidate.role != RoleEnum.CANDIDATE:
                 raise ServiceError("Hiring assignments can only be given to candidate users", status_code=422)
+            if not organization_service.user_has_access(candidate, assessment.organization_id):
+                raise ServiceError("Candidate does not have access to this organization", status_code=403)
             existing = self.db.execute(
                 select(HiringAssignment).where(
                     HiringAssignment.assessment_id == assessment.id,
@@ -365,15 +562,15 @@ class HiringService:
         self.db.commit()
         return HiringAssignmentListResponse(items=[self._assignment_summary(item) for item in created_or_existing])
 
-    def list_assessment_assignments(self, assessment_id: str) -> HiringAssignmentListResponse:
-        self._get_assessment_or_404(assessment_id)
+    def list_assessment_assignments(self, assessment_id: str, *, organization_id: str) -> HiringAssignmentListResponse:
+        self._get_assessment_or_404(assessment_id, organization_id=organization_id)
         assignments = list(
             self.db.execute(
                 select(HiringAssignment)
                 .options(
-                    joinedload(HiringAssignment.assessment).joinedload(HiringAssessment.items),
-                    joinedload(HiringAssignment.candidate),
-                    joinedload(HiringAssignment.submissions).joinedload(HiringSubmission.item),
+                    selectinload(HiringAssignment.assessment).selectinload(HiringAssessment.items),
+                    selectinload(HiringAssignment.candidate),
+                    selectinload(HiringAssignment.submissions).selectinload(HiringSubmission.item),
                 )
                 .where(HiringAssignment.assessment_id == assessment_id)
                 .order_by(HiringAssignment.assigned_at.desc())
@@ -390,8 +587,9 @@ class HiringService:
         assignment_id: str,
         payload: HiringAssignmentAccessUpdateRequest,
         actor: User,
+        organization_id: str,
     ) -> HiringAssignmentSummaryResponse:
-        assignment = self._get_assignment_or_404(assignment_id)
+        assignment = self._get_assignment_or_404(assignment_id, organization_id=organization_id)
         assignment.access_revoked = payload.access_revoked
         if payload.access_revoked:
             assignment.invite_token = None
@@ -408,16 +606,59 @@ class HiringService:
         self.db.commit()
         return self._assignment_summary(assignment)
 
-    def list_candidate_assignments(self, *, actor: User) -> HiringAssignmentListResponse:
+    def clear_assignment_audio(self, *, assignment_id: str, actor: User, organization_id: str) -> HiringAssignmentSummaryResponse:
+        assignment = self._get_assignment_or_404(assignment_id, organization_id=organization_id)
+        self._ensure_assignment_can_be_reworked(assignment)
+        candidate_items = [item for item in (assignment.assessment.items or []) if item.assignment_id == assignment.id]
+        stored_paths = [Path(item.stored_path) for item in candidate_items if item.stored_path]
+        for item in candidate_items:
+            self.db.delete(item)
+        assignment.version += 1
+        self._log_hiring_event(
+            "CLEAR_HIRING_ASSIGNMENT_AUDIO",
+            actor=actor,
+            resource_type="hiring_assignment",
+            resource_id=assignment.id,
+            assignment=assignment,
+            metadata={"candidate_id": assignment.candidate_id, "removed_items": len(candidate_items)},
+        )
+        self.db.commit()
+        self._remove_managed_audio_files(stored_paths)
+        return self._assignment_summary(assignment)
+
+    def delete_assignment(self, *, assignment_id: str, actor: User, organization_id: str) -> HiringAssignmentDeleteResponse:
+        assignment = self._get_assignment_or_404(assignment_id, organization_id=organization_id)
+        self._ensure_assignment_can_be_reworked(assignment)
+        stored_paths = [
+            Path(item.stored_path)
+            for item in (assignment.assessment.items or [])
+            if item.assignment_id == assignment.id and item.stored_path
+        ]
+        self._log_hiring_event(
+            "DELETE_HIRING_ASSIGNMENT",
+            actor=actor,
+            resource_type="hiring_assignment",
+            resource_id=assignment.id,
+            assignment=assignment,
+            metadata={"candidate_id": assignment.candidate_id},
+        )
+        self.db.delete(assignment)
+        self.db.commit()
+        self._remove_managed_audio_files(stored_paths)
+        return HiringAssignmentDeleteResponse(deleted_assignment_id=assignment_id)
+
+    def list_candidate_assignments(self, *, actor: User, organization_id: str) -> HiringAssignmentListResponse:
         assignments = list(
             self.db.execute(
                 select(HiringAssignment)
                 .options(
-                    joinedload(HiringAssignment.assessment).joinedload(HiringAssessment.items),
-                    joinedload(HiringAssignment.candidate),
-                    joinedload(HiringAssignment.submissions).joinedload(HiringSubmission.item),
+                    selectinload(HiringAssignment.assessment).selectinload(HiringAssessment.items),
+                    selectinload(HiringAssignment.candidate),
+                    selectinload(HiringAssignment.submissions).selectinload(HiringSubmission.item),
                 )
                 .where(HiringAssignment.candidate_id == actor.id)
+                .join(HiringAssessment, HiringAssessment.id == HiringAssignment.assessment_id)
+                .where(HiringAssessment.organization_id == organization_id)
                 .where(HiringAssignment.access_revoked.is_(False))
                 .order_by(HiringAssignment.assigned_at.desc())
             )
@@ -427,13 +668,19 @@ class HiringService:
         )
         return HiringAssignmentListResponse(items=[self._assignment_summary(item) for item in assignments])
 
-    def get_candidate_assignment(self, *, assignment_id: str, actor: User) -> HiringCandidateAssignmentDetailResponse:
-        assignment = self._get_candidate_assignment_or_404(assignment_id, actor)
+    def get_candidate_assignment(
+        self,
+        *,
+        assignment_id: str,
+        actor: User,
+        organization_id: str,
+    ) -> HiringCandidateAssignmentDetailResponse:
+        assignment = self._get_candidate_assignment_or_404(assignment_id, actor, organization_id=organization_id)
         self._mark_assignment_opened(assignment, actor=actor)
         return self._candidate_assignment_detail(assignment, include_reference=False)
 
-    def get_admin_assignment_review(self, assignment_id: str) -> HiringAdminAssignmentReviewResponse:
-        assignment = self._get_assignment_or_404(assignment_id)
+    def get_admin_assignment_review(self, assignment_id: str, *, organization_id: str) -> HiringAdminAssignmentReviewResponse:
+        assignment = self._get_assignment_or_404(assignment_id, organization_id=organization_id)
         detail = self._candidate_assignment_detail(assignment, include_reference=True)
         return HiringAdminAssignmentReviewResponse(
             **detail.model_dump(),
@@ -455,27 +702,20 @@ class HiringService:
         payload: HiringSubmissionUpdateRequest,
         provided_fields: set[str],
         actor: User,
+        organization_id: str,
     ) -> HiringCandidateAssignmentDetailResponse:
-        submission = self._get_candidate_submission_or_404(submission_id, actor)
+        submission = self._get_candidate_submission_or_404(submission_id, actor, organization_id=organization_id)
         assignment = submission.assignment
         self._ensure_assignment_editable(assignment)
         if submission.version != payload.version:
             raise ServiceError("Submission was updated elsewhere. Reload and try again.", status_code=409)
+        self._guard_submission_update_features(assignment.assessment, payload=payload, provided_fields=provided_fields)
 
         if "final_transcript" in provided_fields and payload.final_transcript is not None:
-            message = find_invalid_annotation_text(payload.final_transcript, "transcript")
-            if message:
-                raise ServiceError(message, status_code=422)
             submission.final_transcript = payload.final_transcript
         if "notes" in provided_fields and payload.notes is not None:
-            message = find_invalid_annotation_text(payload.notes, "notes")
-            if message:
-                raise ServiceError(message, status_code=422)
             submission.notes = payload.notes
         if "pii_text" in provided_fields and payload.pii_text is not None:
-            message = find_invalid_annotation_text(payload.pii_text, "PII answer")
-            if message:
-                raise ServiceError(message, status_code=422)
             submission.pii_text = payload.pii_text
         if "pii_entries" in provided_fields and payload.pii_entries is not None:
             submission.pii_entries = [entry.model_dump() for entry in payload.pii_entries]
@@ -505,10 +745,10 @@ class HiringService:
             metadata={"item_id": submission.item_id, "changed_fields": sorted(provided_fields - {"version"})},
         )
         self.db.commit()
-        return self.get_candidate_assignment(assignment_id=assignment.id, actor=actor)
+        return self.get_candidate_assignment(assignment_id=assignment.id, actor=actor, organization_id=organization_id)
 
-    def submit_assignment(self, *, assignment_id: str, actor: User) -> HiringCandidateAssignmentDetailResponse:
-        assignment = self._get_candidate_assignment_or_404(assignment_id, actor)
+    def submit_assignment(self, *, assignment_id: str, actor: User, organization_id: str) -> HiringCandidateAssignmentDetailResponse:
+        assignment = self._get_candidate_assignment_or_404(assignment_id, actor, organization_id=organization_id)
         self._ensure_assignment_editable(assignment)
         missing = self._submission_readiness_errors(assignment)
         if missing:
@@ -529,7 +769,7 @@ class HiringService:
             metadata={"submitted_items": len(assignment.submissions or [])},
         )
         self.db.commit()
-        return self.get_candidate_assignment(assignment_id=assignment.id, actor=actor)
+        return self.get_candidate_assignment(assignment_id=assignment.id, actor=actor, organization_id=organization_id)
 
     def update_submission_validation(
         self,
@@ -537,8 +777,9 @@ class HiringService:
         submission_id: str,
         payload: HiringSubmissionValidationRequest,
         actor: User,
+        organization_id: str,
     ) -> HiringSubmissionResponse:
-        submission = self._get_submission_or_404(submission_id)
+        submission = self._get_submission_or_404(submission_id, organization_id=organization_id)
         submission.validation_status = payload.validation_status
         submission.validation_feedback = payload.validation_feedback
         submission.version += 1
@@ -559,8 +800,9 @@ class HiringService:
         assignment_id: str,
         payload: HiringScorecardUpdateRequest,
         actor: User,
+        organization_id: str,
     ) -> HiringAdminAssignmentReviewResponse:
-        assignment = self._get_assignment_or_404(assignment_id)
+        assignment = self._get_assignment_or_404(assignment_id, organization_id=organization_id)
         rubric_scores = self._validate_rubric_scores(assignment.assessment, payload.rubric_scores)
         assignment.transcript_score = _safe_decimal(payload.transcript_score)
         assignment.pii_score = _safe_decimal(payload.pii_score)
@@ -584,7 +826,7 @@ class HiringService:
             metadata={"decision": payload.decision.value, "total_score": total_score},
         )
         self.db.commit()
-        return self.get_admin_assignment_review(assignment.id)
+        return self.get_admin_assignment_review(assignment.id, organization_id=organization_id)
 
     def create_assignment_invite(
         self,
@@ -592,9 +834,10 @@ class HiringService:
         assignment_id: str,
         actor: User,
         public_base_url: str,
+        organization_id: str,
         expires_in_days: int = 14,
     ) -> HiringAssignmentInviteResponse:
-        assignment = self._get_assignment_or_404(assignment_id)
+        assignment = self._get_assignment_or_404(assignment_id, organization_id=organization_id)
         if assignment.access_revoked:
             raise ServiceError("Restore assignment access before creating an invite", status_code=409)
         temporary_password = self._generate_temporary_password()
@@ -623,58 +866,69 @@ class HiringService:
             invite_expires_at=assignment.invite_expires_at,
         )
 
-    def assessment_ranking(self, assessment_id: str) -> HiringRankingResponse:
-        assessment = self._get_assessment_or_404(assessment_id)
-        assignments = sorted(
-            assessment.assignments or [],
-            key=lambda assignment: (
-                assignment.total_score is None,
-                -(float(assignment.total_score or 0)),
-                assignment.submitted_at or datetime.min.replace(tzinfo=UTC),
+    def assessment_ranking(self, assessment_id: str, *, organization_id: str) -> HiringRankingResponse:
+        assessment = self._get_assessment_or_404(assessment_id, organization_id=organization_id)
+        ranking_inputs = [
+            (assignment, self._assignment_reference_summary(assignment))
+            for assignment in (assessment.assignments or [])
+        ]
+        ranking_inputs = sorted(
+            ranking_inputs,
+            key=lambda entry: (
+                entry[1]["average_word_error_rate"] is None,
+                entry[1]["average_word_error_rate"] if entry[1]["average_word_error_rate"] is not None else 0,
+                entry[0].total_score is None,
+                -(float(entry[0].total_score or 0)),
+                entry[0].submitted_at or datetime.max.replace(tzinfo=timezone.utc),
             ),
         )
-        items = [
-            HiringRankingItem(
-                rank=index,
-                assignment_id=assignment.id,
-                candidate_id=assignment.candidate_id,
-                candidate_name=self._candidate_name_for_admin(assignment),
-                candidate_email=self._candidate_email_for_admin(assignment),
-                candidate_label=self._candidate_label(assignment),
-                candidate_identity_hidden=bool(assessment.blind_review_enabled),
-                status=assignment.status,
-                decision=assignment.decision,
-                submitted_at=assignment.submitted_at,
-                evaluated_at=assignment.evaluated_at,
-                total_score=_score_to_float(assignment.total_score),
-                progress_percent=self._progress_percent(assignment),
-                validated_count=len(
-                    [
-                        submission
-                        for submission in (assignment.submissions or [])
-                        if submission.validation_status == HiringSubmissionValidationStatusEnum.VALIDATED
-                    ]
-                ),
-                rejected_count=len(
-                    [
-                        submission
-                        for submission in (assignment.submissions or [])
-                        if submission.validation_status == HiringSubmissionValidationStatusEnum.REJECTED
-                    ]
-                ),
-                item_count=len(self._assignment_items(assignment)),
-                time_spent_seconds=self._time_spent_seconds(assignment),
+        items = []
+        for index, (assignment, reference_summary) in enumerate(ranking_inputs, start=1):
+            items.append(
+                HiringRankingItem(
+                    rank=index,
+                    assignment_id=assignment.id,
+                    candidate_id=assignment.candidate_id,
+                    candidate_name=self._candidate_name_for_admin(assignment),
+                    candidate_email=self._candidate_email_for_admin(assignment),
+                    candidate_label=self._candidate_label(assignment),
+                    candidate_identity_hidden=bool(assessment.blind_review_enabled),
+                    status=assignment.status,
+                    decision=assignment.decision,
+                    submitted_at=assignment.submitted_at,
+                    evaluated_at=assignment.evaluated_at,
+                    total_score=_score_to_float(assignment.total_score),
+                    average_word_error_rate=reference_summary["average_word_error_rate"],
+                    transcript_accuracy_percent=reference_summary["transcript_accuracy_percent"],
+                    reference_item_count=reference_summary["reference_item_count"],
+                    progress_percent=self._progress_percent(assignment),
+                    validated_count=len(
+                        [
+                            submission
+                            for submission in (assignment.submissions or [])
+                            if submission.validation_status == HiringSubmissionValidationStatusEnum.VALIDATED
+                        ]
+                    ),
+                    rejected_count=len(
+                        [
+                            submission
+                            for submission in (assignment.submissions or [])
+                            if submission.validation_status == HiringSubmissionValidationStatusEnum.REJECTED
+                        ]
+                    ),
+                    item_count=len(self._assignment_items(assignment)),
+                    time_spent_seconds=self._time_spent_seconds(assignment),
+                )
             )
-            for index, assignment in enumerate(assignments, start=1)
-        ]
         return HiringRankingResponse(items=items)
 
-    def assignment_audit_events(self, assignment_id: str) -> HiringAuditEventListResponse:
-        self._get_assignment_or_404(assignment_id)
+    def assignment_audit_events(self, assignment_id: str, *, organization_id: str) -> HiringAuditEventListResponse:
+        self._get_assignment_or_404(assignment_id, organization_id=organization_id)
         events = list(
             self.db.execute(
                 select(SecurityAuditEvent)
                 .where(SecurityAuditEvent.resource_type.in_(["hiring_assignment", "hiring_submission", "hiring_audio"]))
+                .where(SecurityAuditEvent.organization_id == organization_id)
                 .order_by(SecurityAuditEvent.created_at.desc())
                 .limit(500)
             )
@@ -687,9 +941,9 @@ class HiringService:
         ]
         return HiringAuditEventListResponse(items=[self._audit_event_response(event) for event in filtered])
 
-    def candidate_download_path(self, *, assignment_id: str, item_id: str, actor: User) -> tuple[Path, str]:
-        assignment = self._get_candidate_assignment_or_404(assignment_id, actor)
-        self._ensure_download_allowed(assignment)
+    def candidate_audio_path(self, *, assignment_id: str, item_id: str, actor: User, organization_id: str) -> tuple[Path, str]:
+        assignment = self._get_candidate_assignment_or_404(assignment_id, actor, organization_id=organization_id)
+        self._ensure_playback_allowed(assignment)
         item = next((candidate for candidate in self._assignment_items(assignment) if candidate.id == item_id), None)
         if not item:
             raise ServiceError("Hiring assessment item not found", status_code=404)
@@ -698,33 +952,35 @@ class HiringService:
             raise ServiceError("Hiring audio file not found", status_code=404)
         return path, item.original_filename
 
-    def candidate_zip_bytes(self, *, assignment_id: str, actor: User) -> tuple[bytes, str]:
-        assignment = self._get_candidate_assignment_or_404(assignment_id, actor)
-        self._ensure_download_allowed(assignment)
-        output = BytesIO()
-        used_names: set[str] = set()
-        with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-            for item in self._assignment_items(assignment):
-                path = Path(item.stored_path)
-                if not path.is_file():
-                    continue
-                archive_name = self._unique_archive_name(item.original_filename, used_names)
-                archive.write(path, archive_name)
-        filename = f"{assignment.assessment.title.replace(' ', '_').lower()}_{assignment.id}.zip"
-        return output.getvalue(), filename
+    def admin_audio_path(self, *, assignment_id: str, item_id: str, organization_id: str) -> tuple[Path, str]:
+        assignment = self._get_assignment_or_404(assignment_id, organization_id=organization_id)
+        item = next((candidate for candidate in self._assignment_items(assignment) if candidate.id == item_id), None)
+        if not item:
+            raise ServiceError("Hiring assessment item not found", status_code=404)
+        path = Path(item.stored_path)
+        if not path.is_file():
+            raise ServiceError("Hiring audio file not found", status_code=404)
+        return path, item.original_filename
 
-    def _get_assessment_or_404(self, assessment_id: str) -> HiringAssessment:
+    def reject_candidate_audio_download(self, *, assignment_id: str, actor: User, organization_id: str) -> None:
+        self._get_candidate_assignment_or_404(assignment_id, actor, organization_id=organization_id)
+        raise ServiceError("Candidate audio downloads are disabled. Use in-app playback.", status_code=403)
+
+    def _get_assessment_or_404(self, assessment_id: str, *, organization_id: str | None = None) -> HiringAssessment:
+        filters = [HiringAssessment.id == assessment_id]
+        if organization_id:
+            filters.append(HiringAssessment.organization_id == organization_id)
         assessment = (
             self.db.execute(
                 select(HiringAssessment)
                 .options(
-                    joinedload(HiringAssessment.items),
-                    joinedload(HiringAssessment.assignments)
-                    .joinedload(HiringAssignment.submissions)
-                    .joinedload(HiringSubmission.item),
-                    joinedload(HiringAssessment.assignments).joinedload(HiringAssignment.candidate),
+                    selectinload(HiringAssessment.items),
+                    selectinload(HiringAssessment.assignments)
+                    .selectinload(HiringAssignment.submissions)
+                    .selectinload(HiringSubmission.item),
+                    selectinload(HiringAssessment.assignments).selectinload(HiringAssignment.candidate),
                 )
-                .where(HiringAssessment.id == assessment_id)
+                .where(*filters)
             )
             .unique()
             .scalar_one_or_none()
@@ -733,54 +989,66 @@ class HiringService:
             raise ServiceError("Hiring assessment not found", status_code=404)
         return assessment
 
-    def _get_assignment_or_404(self, assignment_id: str) -> HiringAssignment:
+    def _get_assignment_or_404(self, assignment_id: str, *, organization_id: str | None = None) -> HiringAssignment:
         assignment = (
             self.db.execute(
                 select(HiringAssignment)
                 .options(
-                    joinedload(HiringAssignment.assessment).joinedload(HiringAssessment.items),
-                    joinedload(HiringAssignment.candidate),
-                    joinedload(HiringAssignment.submissions).joinedload(HiringSubmission.item),
+                    selectinload(HiringAssignment.assessment).selectinload(HiringAssessment.items),
+                    selectinload(HiringAssignment.candidate),
+                    selectinload(HiringAssignment.submissions).selectinload(HiringSubmission.item),
                 )
                 .where(HiringAssignment.id == assignment_id)
             )
             .unique()
             .scalar_one_or_none()
         )
-        if not assignment:
+        if not assignment or (organization_id and assignment.assessment.organization_id != organization_id):
             raise ServiceError("Hiring assignment not found", status_code=404)
         return assignment
 
-    def _get_candidate_assignment_or_404(self, assignment_id: str, actor: User) -> HiringAssignment:
-        assignment = self._get_assignment_or_404(assignment_id)
+    def _get_candidate_assignment_or_404(
+        self,
+        assignment_id: str,
+        actor: User,
+        *,
+        organization_id: str | None = None,
+    ) -> HiringAssignment:
+        assignment = self._get_assignment_or_404(assignment_id, organization_id=organization_id)
         if actor.role != RoleEnum.CANDIDATE or assignment.candidate_id != actor.id:
             raise ServiceError("Hiring assignment is not assigned to you", status_code=403)
         if assignment.access_revoked:
             raise ServiceError("Hiring assignment access has been revoked", status_code=403)
         return assignment
 
-    def _get_submission_or_404(self, submission_id: str) -> HiringSubmission:
+    def _get_submission_or_404(self, submission_id: str, *, organization_id: str | None = None) -> HiringSubmission:
         submission = (
             self.db.execute(
                 select(HiringSubmission)
                 .options(
-                    joinedload(HiringSubmission.assignment)
-                    .joinedload(HiringAssignment.assessment)
-                    .joinedload(HiringAssessment.items),
-                    joinedload(HiringSubmission.assignment).joinedload(HiringAssignment.candidate),
-                    joinedload(HiringSubmission.item),
+                    selectinload(HiringSubmission.assignment)
+                    .selectinload(HiringAssignment.assessment)
+                    .selectinload(HiringAssessment.items),
+                    selectinload(HiringSubmission.assignment).selectinload(HiringAssignment.candidate),
+                    selectinload(HiringSubmission.item),
                 )
                 .where(HiringSubmission.id == submission_id)
             )
             .unique()
             .scalar_one_or_none()
         )
-        if not submission:
+        if not submission or (organization_id and submission.assignment.assessment.organization_id != organization_id):
             raise ServiceError("Hiring submission not found", status_code=404)
         return submission
 
-    def _get_candidate_submission_or_404(self, submission_id: str, actor: User) -> HiringSubmission:
-        submission = self._get_submission_or_404(submission_id)
+    def _get_candidate_submission_or_404(
+        self,
+        submission_id: str,
+        actor: User,
+        *,
+        organization_id: str | None = None,
+    ) -> HiringSubmission:
+        submission = self._get_submission_or_404(submission_id, organization_id=organization_id)
         if actor.role != RoleEnum.CANDIDATE or submission.assignment.candidate_id != actor.id:
             raise ServiceError("Hiring submission is not assigned to you", status_code=403)
         if submission.assignment.access_revoked:
@@ -796,8 +1064,23 @@ class HiringService:
         if deadline_at and deadline_at <= _now():
             raise ServiceError("Hiring assessment deadline has passed", status_code=409)
 
-    def _ensure_download_allowed(self, assignment: HiringAssignment) -> None:
+    def _ensure_playback_allowed(self, assignment: HiringAssignment) -> None:
         self._ensure_assignment_editable(assignment)
+
+    def _ensure_assignment_can_be_reworked(self, assignment: HiringAssignment) -> None:
+        if assignment.status in {HiringAssignmentStatusEnum.SUBMITTED, HiringAssignmentStatusEnum.EVALUATED}:
+            raise ServiceError("Submitted hiring assignments cannot be removed or changed", status_code=409)
+
+    def _remove_managed_audio_files(self, paths: list[Path]) -> None:
+        upload_root = settings.upload_path.resolve()
+        for path in paths:
+            try:
+                resolved = path.resolve(strict=False)
+                if upload_root == resolved or upload_root not in resolved.parents:
+                    continue
+                resolved.unlink(missing_ok=True)
+            except OSError:
+                continue
 
     def _mark_assignment_opened(self, assignment: HiringAssignment, *, actor: User) -> None:
         if assignment.started_at or assignment.status in {HiringAssignmentStatusEnum.SUBMITTED, HiringAssignmentStatusEnum.EVALUATED}:
@@ -830,7 +1113,7 @@ class HiringService:
         if assessment.due_at:
             return _as_utc(assessment.due_at)
         if assessment.due_date:
-            return datetime.combine(assessment.due_date + timedelta(days=1), time.min, tzinfo=UTC)
+            return datetime.combine(assessment.due_date + timedelta(days=1), time.min, tzinfo=timezone.utc)
         return None
 
     def _submission_deadline_at(self, assignment: HiringAssignment) -> datetime | None:
@@ -875,13 +1158,15 @@ class HiringService:
                 submission
                 for submission in (assignment.submissions or [])
                 if submission.final_transcript.strip()
-                and submission.pii_reviewed
+                and (not self._assessment_pii_enabled(assignment.assessment) or submission.pii_reviewed)
                 and not self._metadata_has_missing_required(assignment.assessment, submission.metadata_values)
             ]
         )
         return round((ready / item_count) * 100, 1)
 
     def _metadata_has_missing_required(self, assessment: HiringAssessment, values: dict | None) -> bool:
+        if not self._assessment_metadata_enabled(assessment):
+            return False
         values = values or {}
         fields = [HiringMetadataField.model_validate(field) for field in (assessment.metadata_schema or [])]
         return any(field.required and str(values.get(field.key) or "").strip() == "" for field in fields)
@@ -921,6 +1206,7 @@ class HiringService:
             actor=actor,
             resource_type=resource_type,
             resource_id=resource_id,
+            organization_id=assignment.assessment.organization_id,
             metadata={
                 "assessment_id": assignment.assessment_id,
                 "assignment_id": assignment.id,
@@ -953,7 +1239,7 @@ class HiringService:
                 continue
             if not submission.final_transcript.strip():
                 errors.append(f"{item.original_filename}: transcript is required")
-            if not submission.pii_reviewed:
+            if self._assessment_pii_enabled(assignment.assessment) and not submission.pii_reviewed:
                 errors.append(f"{item.original_filename}: PII review is required")
             try:
                 self._validate_metadata_values(assignment.assessment, submission.metadata_values, require_all=True)
@@ -985,6 +1271,78 @@ class HiringService:
                 candidate_assignment.submissions.append(submission)
                 self.db.add(submission)
 
+    def _scan_hiring_folder(self, folder: Path, *, recursive: bool) -> tuple[list[Path], int, list[str]]:
+        files: list[Path] = []
+        skipped = 0
+        errors: list[str] = []
+        try:
+            iterator = folder.rglob("*") if recursive else folder.iterdir()
+            for path in iterator:
+                if path.name.startswith(".") or not path.is_file():
+                    continue
+                if path.suffix.lower() not in SUPPORTED_HIRING_AUDIO_EXTENSIONS:
+                    skipped += 1
+                    self._append_import_message(errors, f"Skipped non-WAV file: {path.name}")
+                    continue
+                files.append(path)
+        except OSError as exc:
+            raise ServiceError(
+                "Unable to read hiring audio folder. Check backend filesystem permissions.",
+                status_code=403,
+            ) from exc
+        return files, skipped, errors
+
+    def _count_wav_files(self, folder: Path, *, recursive: bool) -> int:
+        files, _, _ = self._scan_hiring_folder(folder, recursive=recursive)
+        return len(files)
+
+    def _existing_folder_import_sources(
+        self,
+        assessment: HiringAssessment,
+        *,
+        assignment: HiringAssignment | None,
+    ) -> set[str]:
+        assignment_id = assignment.id if assignment else None
+        return {
+            item.original_source
+            for item in (assessment.items or [])
+            if item.assignment_id == assignment_id and item.original_source
+        }
+
+    def _append_import_message(self, errors: list[str], message: str) -> None:
+        if len(errors) < HIRING_FOLDER_IMPORT_MAX_MESSAGES:
+            errors.append(message)
+
+    def _ensure_import_can_be_stored(self, *, file_count: int, total_bytes: int) -> None:
+        max_files = max(1, settings.hiring_audio_import_max_files)
+        if file_count > max_files:
+            raise ServiceError(
+                f"Import contains {file_count} WAV files. Import at most {max_files} files at a time.",
+                status_code=422,
+                extra={"file_count": file_count, "max_files": max_files},
+            )
+        if file_count == 0 or total_bytes <= 0:
+            return
+        upload_path = settings.upload_path
+        try:
+            disk_usage = shutil.disk_usage(upload_path)
+        except OSError as exc:
+            raise ServiceError("Unable to check upload disk space", status_code=507) from exc
+        reserve_bytes = max(0, settings.hiring_audio_import_min_free_bytes)
+        required_bytes = total_bytes + reserve_bytes
+        if disk_usage.free < required_bytes:
+            raise ServiceError(
+                "Not enough disk space to import this audio folder. Free space, reduce the import size, or lower the configured reserve.",
+                status_code=507,
+                extra={
+                    "free_bytes": disk_usage.free,
+                    "required_bytes": required_bytes,
+                    "import_bytes": total_bytes,
+                    "reserve_bytes": reserve_bytes,
+                    "file_count": file_count,
+                },
+            )
+
     def _assignment_items(self, assignment: HiringAssignment) -> list[HiringAssessmentItem]:
         items_by_id: dict[str, HiringAssessmentItem] = {}
         for submission in assignment.submissions or []:
@@ -1015,6 +1373,10 @@ class HiringService:
         *,
         require_all: bool,
     ) -> None:
+        if not self._assessment_metadata_enabled(assessment):
+            if values:
+                raise ServiceError("Metadata is disabled for this organization", status_code=403)
+            return
         fields = [HiringMetadataField.model_validate(field) for field in (assessment.metadata_schema or [])]
         fields_by_key = {field.key: field for field in fields}
         for key in values.keys():
@@ -1038,6 +1400,39 @@ class HiringService:
                     raise ServiceError(f"{field.label} must be a date", status_code=422) from exc
             if field.type == "select" and str(value) not in field.options:
                 raise ServiceError(f"{field.label} must be one of: {', '.join(field.options)}", status_code=422)
+
+    def _guard_assessment_features(
+        self,
+        organization: Organization,
+        *,
+        metadata_schema: list[HiringMetadataField],
+        pii_label_keys: list[str],
+    ) -> None:
+        if metadata_schema and not organization.metadata_enabled:
+            raise ServiceError("Hiring metadata fields are disabled for this organization", status_code=403)
+        if pii_label_keys and not organization.pii_enabled:
+            raise ServiceError("Hiring PII review is disabled for this organization", status_code=403)
+
+    def _guard_submission_update_features(
+        self,
+        assessment: HiringAssessment,
+        *,
+        payload: HiringSubmissionUpdateRequest,
+        provided_fields: set[str],
+    ) -> None:
+        if not self._assessment_metadata_enabled(assessment) and "metadata_values" in provided_fields and payload.metadata_values:
+            raise ServiceError("Metadata is disabled for this organization", status_code=403)
+        pii_fields = {"pii_annotations", "pii_text", "pii_entries", "pii_reviewed"}
+        if self._assessment_pii_enabled(assessment) or not (provided_fields & pii_fields):
+            return
+        if payload.pii_annotations or payload.pii_text or payload.pii_entries or payload.pii_reviewed:
+            raise ServiceError("PII review is disabled for this organization", status_code=403)
+
+    def _assessment_metadata_enabled(self, assessment: HiringAssessment) -> bool:
+        return bool(assessment.organization.metadata_enabled)
+
+    def _assessment_pii_enabled(self, assessment: HiringAssessment) -> bool:
+        return bool(assessment.organization.pii_enabled)
 
     def _normalize_pii_annotations(self, annotations: list[PIIAnnotation], *, transcript: str) -> list[dict]:
         normalized = []
@@ -1069,13 +1464,14 @@ class HiringService:
         return path
 
     def _import_zip_file(self, assessment: HiringAssessment, upload: UploadFile) -> int:
-        content = upload.file.read()
         imported = 0
         try:
-            archive = zipfile.ZipFile(BytesIO(content))
-        except zipfile.BadZipFile as exc:
+            upload.file.seek(0)
+            archive = zipfile.ZipFile(upload.file)
+        except (OSError, zipfile.BadZipFile) as exc:
             raise ServiceError("Uploaded ZIP file is not readable", status_code=422) from exc
         with archive:
+            wav_members = []
             for member in archive.infolist():
                 if member.is_dir():
                     continue
@@ -1086,6 +1482,12 @@ class HiringService:
                     continue
                 if path.suffix.lower() not in SUPPORTED_HIRING_AUDIO_EXTENSIONS:
                     raise ServiceError("ZIP file can only contain WAV files", status_code=422)
+                wav_members.append((member, path))
+            self._ensure_import_can_be_stored(
+                file_count=len(wav_members),
+                total_bytes=sum(member.file_size for member, _ in wav_members),
+            )
+            for member, path in wav_members:
                 with archive.open(member) as source_file:
                     self._create_item_from_fileobj(
                         assessment=assessment,
@@ -1158,16 +1560,24 @@ class HiringService:
         reference_metadata: dict | None = None,
         external_id: str | None = None,
         assignment: HiringAssignment | None = None,
+        sort_order: int | None = None,
     ) -> HiringAssessmentItem:
         safe_filename = Path(filename).name
         if Path(safe_filename).suffix.lower() not in SUPPORTED_HIRING_AUDIO_EXTENSIONS:
             raise ServiceError("Only WAV files can be imported into hiring assessments", status_code=422)
         item_id = str(uuid.uuid4())
         destination_dir = settings.upload_path / "hiring" / "audio" / assessment.id
-        destination_dir.mkdir(parents=True, exist_ok=True)
         destination = destination_dir / f"{item_id}{Path(safe_filename).suffix.lower()}"
-        with destination.open("wb") as output:
-            shutil.copyfileobj(fileobj, output)
+        try:
+            destination_dir.mkdir(parents=True, exist_ok=True)
+            with destination.open("wb") as output:
+                shutil.copyfileobj(fileobj, output)
+        except OSError as exc:
+            destination.unlink(missing_ok=True)
+            raise ServiceError(
+                "Unable to store imported hiring audio. Check disk space and backend write permissions.",
+                status_code=507,
+            ) from exc
         item = HiringAssessmentItem(
             id=item_id,
             assessment_id=assessment.id,
@@ -1180,7 +1590,9 @@ class HiringService:
             reference_pii_annotations=reference_pii_annotations or [],
             reference_pii_entries=reference_pii_entries or [],
             reference_metadata=reference_metadata or {},
-            sort_order=self._next_item_sort_order(assessment, assignment=assignment),
+            sort_order=sort_order
+            if sort_order is not None
+            else self._next_item_sort_order(assessment, assignment=assignment),
         )
         self.db.add(item)
         self.db.flush()
@@ -1321,6 +1733,31 @@ class HiringService:
             reference_metrics=self._reference_metrics(submission) if include_reference_metrics else None,
         )
 
+    def _assignment_reference_summary(self, assignment: HiringAssignment) -> dict[str, float | int | None]:
+        total_distance = 0
+        total_reference_words = 0
+        reference_item_count = 0
+        for submission in self._sorted_assignment_submissions(assignment):
+            reference_words = self._words(submission.item.reference_transcript or "")
+            if not reference_words:
+                continue
+            reference_item_count += 1
+            total_reference_words += len(reference_words)
+            total_distance += self._levenshtein(reference_words, self._words(submission.final_transcript))
+
+        if total_reference_words == 0:
+            return {
+                "average_word_error_rate": None,
+                "transcript_accuracy_percent": None,
+                "reference_item_count": 0,
+            }
+        word_error_rate = round(total_distance / total_reference_words, 4)
+        return {
+            "average_word_error_rate": word_error_rate,
+            "transcript_accuracy_percent": round(max(0.0, 1.0 - min(word_error_rate, 1.0)) * 100, 1),
+            "reference_item_count": reference_item_count,
+        }
+
     def _reference_metrics(self, submission: HiringSubmission) -> HiringReferenceMetrics:
         reference = submission.item.reference_transcript or ""
         reference_words = self._words(reference) if reference.strip() else []
@@ -1360,16 +1797,6 @@ class HiringService:
 
     def _sorted_items(self, items: Iterable[HiringAssessmentItem]) -> list[HiringAssessmentItem]:
         return sorted(items, key=lambda item: (item.sort_order, item.created_at, item.id))
-
-    def _unique_archive_name(self, filename: str, used_names: set[str]) -> str:
-        path = Path(filename)
-        candidate = path.name
-        index = 2
-        while candidate in used_names:
-            candidate = f"{path.stem}_{index}{path.suffix}"
-            index += 1
-        used_names.add(candidate)
-        return candidate
 
     def _words(self, text: str) -> list[str]:
         return [word.strip(".,!?;:\"'()[]{}").lower() for word in text.split() if word.strip()]

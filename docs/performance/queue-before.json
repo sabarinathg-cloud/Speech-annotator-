@@ -1,0 +1,15 @@
+{
+  "dataset_rows": 12000,
+  "alignment_words_per_row": 500,
+  "transport": "in-process ASGI against local PostgreSQL",
+  "requests": 160,
+  "concurrency": 16,
+  "successful_responses": 160,
+  "seconds": 2.334,
+  "requests_per_second": 68.56,
+  "p50_ms": 226.99,
+  "p95_ms": 283.15,
+  "max_ms": 389.02,
+  "statements": 1280,
+  "user_updates": 160
+}

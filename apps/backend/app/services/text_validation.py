@@ -1,8 +1,4 @@
-ALLOWED_TEXT_DESCRIPTION = (
-    "only letters, numbers, spaces, line breaks and . , ? ! - @ are allowed."
-)
-ALLOWED_PUNCTUATION = set(".,?!-@")
-ALLOWED_WHITESPACE = {" ", "\n", "\r", "\t"}
+ALLOWED_TEXT_DESCRIPTION = "all characters are allowed."
 
 
 def invalid_text_message(field_label: str) -> str:
@@ -10,18 +6,8 @@ def invalid_text_message(field_label: str) -> str:
 
 
 def is_valid_annotation_text(value: str | None) -> bool:
-    if not value:
-        return True
-    return all(
-        character in ALLOWED_WHITESPACE
-        or character in ALLOWED_PUNCTUATION
-        or character.isalpha()
-        or character.isdecimal()
-        for character in value
-    )
+    return True
 
 
 def find_invalid_annotation_text(value: str | None, field_label: str) -> str | None:
-    if is_valid_annotation_text(value):
-        return None
-    return invalid_text_message(field_label)
+    return None

@@ -1,6 +1,14 @@
 "use client";
 
-import type { AdminUser, ColumnMappingRequest, JobStatus, Role, TaskStatus, UserStatusFilter } from "@outcomes/shared-types";
+import type {
+  AdminUser,
+  ColumnMappingRequest,
+  JobStatus,
+  Role,
+  TaskStatus,
+  TaskWorkflowType,
+  UserStatusFilter,
+} from "@outcomes/shared-types";
 import { useEffect, useMemo, useState } from "react";
 
 import { useAuth } from "@/components/auth-provider";
@@ -15,6 +23,7 @@ import {
   previewUpload,
   resetUserPassword,
   uploadExcel,
+  uploadSourceFromPath,
   updateUser,
   validateUpload,
 } from "@/lib/api";
@@ -24,6 +33,7 @@ type TranscriptMapDraft = {
   source_label: string;
   column_name: string;
 };
+type SourceLimitMode = "none" | "next_new_call_ids" | "call_ids" | "rows";
 
 const taskStatuses: Array<TaskStatus | "All"> = [
   "All",
@@ -39,7 +49,7 @@ const roleOptions: Role[] = ["ANNOTATOR", "REVIEWER", "CANDIDATE", "ADMIN"];
 
 function inferTranscriptMaps(columns: string[]): TranscriptMapDraft[] {
   return columns
-    .filter((column) => /transcript/i.test(column) && !/final|corrected/i.test(column))
+    .filter((column) => /transcript/i.test(column) && !/final|corrected|normalized/i.test(column))
     .map((column) => {
       const sourceKey = column
         .replace(/_?transcript$/i, "")
@@ -67,14 +77,81 @@ function formatGateLabel(gateKey: string): string {
     .join(" ");
 }
 
+function formatDuration(seconds: number | null | undefined): string {
+  const totalSeconds = Math.max(0, Math.round(seconds ?? 0));
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const remainingSeconds = totalSeconds % 60;
+  if (hours > 0) return `${hours}h ${minutes}m`;
+  if (minutes > 0) return `${minutes}m ${remainingSeconds}s`;
+  return `${remainingSeconds}s`;
+}
+
+function chooseColumn(columns: string[], preferredNames: string[], fallback = ""): string {
+  const normalized = new Map(columns.map((column) => [column.toLowerCase(), column]));
+  for (const name of preferredNames) {
+    const match = normalized.get(name.toLowerCase());
+    if (match) return match;
+  }
+  return fallback;
+}
+
+function chooseAudioLocationColumn(columns: string[]): string {
+  const exact = chooseColumn(columns, [
+    "segment_audio_path_abs",
+    "segment_audio_path_rel",
+    "file_location",
+    "audio",
+    "audio_path",
+    "audio_file",
+    "audio_filepath",
+    "file_path",
+    "path",
+    "opus_path",
+    "opus_file",
+    "wav_path",
+    "wav_file",
+    "source_path_abs",
+  ]);
+  if (exact) return exact;
+
+  return columns.find((column) => /audio|opus|wav|file.*path|path.*file/i.test(column) && !/transcript/i.test(column)) ?? "";
+}
+
+function chooseComparisonAudioLocationColumn(columns: string[]): string {
+  const exact = chooseColumn(columns, [
+    "comparison_audio_location",
+    "masked_audio_location",
+    "masked_audio_path",
+    "masked_audio",
+    "redacted_audio_path_abs",
+    "redacted_audio_path_rel",
+    "redacted_audio",
+    "comparison_audio",
+  ]);
+  if (exact) return exact;
+
+  return (
+    columns.find((column) => /masked|redacted|comparison/i.test(column) && /audio|opus|wav|path|file/i.test(column)) ?? ""
+  );
+}
+
 export default function AdminUploadPage() {
-  const { accessToken, user } = useAuth();
+  const { accessToken, user, activeOrganizationId } = useAuth();
   const [file, setFile] = useState<File | null>(null);
+  const [sourcePath, setSourcePath] = useState("");
+  const [sourceLimitMode, setSourceLimitMode] = useState<SourceLimitMode>("none");
+  const [sourceLimitValue, setSourceLimitValue] = useState("");
+  const [sourceBatchNumber, setSourceBatchNumber] = useState("1");
+  const [sourceCallIdColumn, setSourceCallIdColumn] = useState("call_id");
+  const [sourceStartAfterCallId, setSourceStartAfterCallId] = useState("");
   const [uploadJobId, setUploadJobId] = useState<string | null>(null);
   const [columns, setColumns] = useState<string[]>([]);
   const [sampleRows, setSampleRows] = useState<Record<string, unknown>[]>([]);
+  const [workflowType, setWorkflowType] = useState<TaskWorkflowType>("TRANSCRIPT_CORRECTION");
   const [idColumn, setIdColumn] = useState("id");
   const [fileLocationColumn, setFileLocationColumn] = useState("file_location");
+  const [comparisonAudioColumn, setComparisonAudioColumn] = useState("");
   const [finalTranscriptColumn, setFinalTranscriptColumn] = useState("");
   const [notesColumn, setNotesColumn] = useState("");
   const [speakerGenderColumn, setSpeakerGenderColumn] = useState("");
@@ -109,29 +186,52 @@ export default function AdminUploadPage() {
   const [busy, setBusy] = useState(false);
 
   const canUpload = user?.role === "ADMIN";
+
+  useEffect(() => {
+    setUploadJobId(null);
+    setColumns([]);
+    setSampleRows([]);
+    setValidationResult(null);
+    setImportResult(null);
+    setImportJob(null);
+    setExportJob(null);
+    setUsers([]);
+    setAllUsers([]);
+    setError(null);
+    setUserActionMessage(null);
+  }, [activeOrganizationId]);
   const mapping = useMemo<ColumnMappingRequest>(
     () => ({
+      workflow_type: workflowType,
       id_column: idColumn,
       file_location_column: fileLocationColumn,
-      transcript_columns: transcriptMaps
-        .filter((item) => item.source_key && item.column_name)
-        .map((item) => ({
-          source_key: item.source_key.trim(),
-          source_label: item.source_label.trim(),
-          column_name: item.column_name
-        })),
-      final_transcript_column: finalTranscriptColumn || null,
-      notes_column: notesColumn || null,
-      core_metadata_columns: {
-        ...(speakerGenderColumn ? { speaker_gender: speakerGenderColumn } : {}),
-        ...(speakerRoleColumn ? { speaker_role: speakerRoleColumn } : {}),
-        ...(languageColumn ? { language: languageColumn } : {}),
-        ...(channelColumn ? { channel: channelColumn } : {}),
-        ...(durationColumn ? { duration_seconds: durationColumn } : {})
-      }
+      comparison_audio_column: workflowType === "AUDIO_COMPARISON" ? comparisonAudioColumn || null : null,
+      transcript_columns:
+        workflowType === "TRANSCRIPT_CORRECTION"
+          ? transcriptMaps
+              .filter((item) => item.source_key && item.column_name)
+              .map((item) => ({
+                source_key: item.source_key.trim(),
+                source_label: item.source_label.trim(),
+                column_name: item.column_name
+              }))
+          : [],
+      final_transcript_column: workflowType === "TRANSCRIPT_CORRECTION" ? finalTranscriptColumn || null : null,
+      notes_column: workflowType === "TRANSCRIPT_CORRECTION" ? notesColumn || null : null,
+      core_metadata_columns:
+        workflowType === "TRANSCRIPT_CORRECTION"
+          ? {
+              ...(speakerGenderColumn ? { speaker_gender: speakerGenderColumn } : {}),
+              ...(speakerRoleColumn ? { speaker_role: speakerRoleColumn } : {}),
+              ...(languageColumn ? { language: languageColumn } : {}),
+              ...(channelColumn ? { channel: channelColumn } : {}),
+              ...(durationColumn ? { duration_seconds: durationColumn } : {})
+            }
+          : {}
     }),
     [
       channelColumn,
+      comparisonAudioColumn,
       durationColumn,
       fileLocationColumn,
       finalTranscriptColumn,
@@ -140,9 +240,38 @@ export default function AdminUploadPage() {
       notesColumn,
       speakerGenderColumn,
       speakerRoleColumn,
-      transcriptMaps
+      transcriptMaps,
+      workflowType
     ]
   );
+
+  function applyPreviewDefaults(preview: Awaited<ReturnType<typeof previewUpload>>) {
+    const audioLocationColumn = chooseAudioLocationColumn(preview.columns);
+    const maskedAudioLocationColumn = chooseComparisonAudioLocationColumn(preview.columns);
+    setColumns(preview.columns);
+    setSampleRows(preview.sample_rows);
+    setIdColumn(
+      chooseColumn(
+        preview.columns,
+        ["segment_id", "id", "task_id", "external_id", "row_id"],
+        audioLocationColumn || preview.columns[0] || ""
+      )
+    );
+    setFileLocationColumn(audioLocationColumn || preview.columns[0] || "");
+    setComparisonAudioColumn(maskedAudioLocationColumn);
+    setFinalTranscriptColumn(
+      chooseColumn(preview.columns, ["final_transcript", "corrected_transcript", "normalized_final_transcript"], "")
+    );
+    setNotesColumn(preview.columns.includes("notes") ? "notes" : "");
+    setSpeakerGenderColumn(preview.columns.includes("speaker_gender") ? "speaker_gender" : "");
+    setSpeakerRoleColumn(preview.columns.includes("speaker_role") ? "speaker_role" : "");
+    setLanguageColumn(preview.columns.includes("language") ? "language" : "");
+    setChannelColumn(preview.columns.includes("channel") ? "channel" : "");
+    setDurationColumn(
+      chooseColumn(preview.columns, ["duration_seconds", "duration_sec", "duration"], "")
+    );
+    setTranscriptMaps(inferTranscriptMaps(preview.columns));
+  }
 
   async function handleUpload() {
     if (!accessToken || !file) return;
@@ -154,28 +283,68 @@ export default function AdminUploadPage() {
       const upload = await uploadExcel(accessToken, file);
       setUploadJobId(upload.upload_job_id);
       const preview = await previewUpload(accessToken, upload.upload_job_id);
-      setColumns(preview.columns);
-      setSampleRows(preview.sample_rows);
-      setIdColumn(preview.columns.includes("id") ? "id" : preview.columns[0] || "");
-      setFileLocationColumn(
-        preview.columns.includes("file_location") ? "file_location" : preview.columns[1] || ""
-      );
-      setFinalTranscriptColumn("");
-      setNotesColumn(preview.columns.includes("notes") ? "notes" : "");
-      setSpeakerGenderColumn(preview.columns.includes("speaker_gender") ? "speaker_gender" : "");
-      setSpeakerRoleColumn(preview.columns.includes("speaker_role") ? "speaker_role" : "");
-      setLanguageColumn(preview.columns.includes("language") ? "language" : "");
-      setChannelColumn(preview.columns.includes("channel") ? "channel" : "");
-      setDurationColumn(
-        preview.columns.includes("duration_seconds")
-          ? "duration_seconds"
-          : preview.columns.includes("duration")
-            ? "duration"
-            : ""
-      );
-      setTranscriptMaps(inferTranscriptMaps(preview.columns));
+      applyPreviewDefaults(preview);
     } catch (err) {
       setError(err instanceof APIError ? err.message : "Upload failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSourcePathLoad() {
+    if (!accessToken || !sourcePath.trim()) return;
+    const isCallIdLimitMode = sourceLimitMode === "call_ids" || sourceLimitMode === "next_new_call_ids";
+    const usesManualBatchNumber = sourceLimitMode === "call_ids" || sourceLimitMode === "rows";
+    const parsedLimit = sourceLimitMode !== "none" && sourceLimitValue.trim() ? Number(sourceLimitValue.trim()) : null;
+    const parsedBatchNumber =
+      usesManualBatchNumber && sourceBatchNumber.trim() ? Number(sourceBatchNumber.trim()) : 1;
+    if (
+      parsedLimit !== null &&
+      (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > (sourceLimitMode === "rows" ? 1000000 : 100000))
+    ) {
+      setError(
+        sourceLimitMode === "rows"
+          ? "Row limit must be a whole number between 1 and 1000000."
+          : "Call ID limit must be a whole number between 1 and 100000."
+      );
+      return;
+    }
+    if (sourceLimitMode !== "none" && parsedLimit === null) {
+      setError("Enter a limit value or choose No limit.");
+      return;
+    }
+    if (
+      usesManualBatchNumber &&
+      (!Number.isInteger(parsedBatchNumber) || parsedBatchNumber < 1 || parsedBatchNumber > 100000)
+    ) {
+      setError("Batch number must be a whole number between 1 and 100000.");
+      return;
+    }
+    if (isCallIdLimitMode && !sourceCallIdColumn.trim()) {
+      setError("Call ID column is required when limiting by call IDs.");
+      return;
+    }
+    const batchOffset = parsedLimit && usesManualBatchNumber ? (parsedBatchNumber - 1) * parsedLimit : 0;
+    const startAfterCallId = sourceStartAfterCallId.trim();
+    setBusy(true);
+    setError(null);
+    setValidationResult(null);
+    setImportResult(null);
+    try {
+      const upload = await uploadSourceFromPath(accessToken, sourcePath.trim(), {
+        call_id_limit: isCallIdLimitMode ? parsedLimit : null,
+        call_id_offset: sourceLimitMode === "call_ids" && !startAfterCallId ? batchOffset : null,
+        call_id_column: sourceCallIdColumn.trim() || "call_id",
+        start_after_call_id: sourceLimitMode === "call_ids" ? startAfterCallId || null : null,
+        skip_existing_call_ids: sourceLimitMode === "next_new_call_ids",
+        row_limit: sourceLimitMode === "rows" ? parsedLimit : null,
+        row_offset: sourceLimitMode === "rows" ? batchOffset : null,
+      });
+      setUploadJobId(upload.upload_job_id);
+      const preview = await previewUpload(accessToken, upload.upload_job_id);
+      applyPreviewDefaults(preview);
+    } catch (err) {
+      setError(err instanceof APIError ? err.message : "Source file load failed");
     } finally {
       setBusy(false);
     }
@@ -300,27 +469,35 @@ export default function AdminUploadPage() {
 
   useEffect(() => {
     if (!accessToken || !canUpload) return;
+    let cancelled = false;
     void (async () => {
       try {
         const response = await fetchUsers(accessToken, userFilterParams);
-        setUsers(response.items);
+        if (!cancelled) setUsers(response.items);
       } catch {
-        setUsers([]);
+        if (!cancelled) setUsers([]);
       }
     })();
-  }, [accessToken, canUpload, userFilterParams]);
+    return () => {
+      cancelled = true;
+    };
+  }, [accessToken, canUpload, userFilterParams, activeOrganizationId]);
 
   useEffect(() => {
     if (!accessToken || !canUpload) return;
+    let cancelled = false;
     void (async () => {
       try {
         const response = await fetchUsers(accessToken);
-        setAllUsers(response.items);
+        if (!cancelled) setAllUsers(response.items);
       } catch {
-        setAllUsers([]);
+        if (!cancelled) setAllUsers([]);
       }
     })();
-  }, [accessToken, canUpload]);
+    return () => {
+      cancelled = true;
+    };
+  }, [accessToken, canUpload, activeOrganizationId]);
 
   async function refreshUsers() {
     if (!accessToken) return;
@@ -408,7 +585,7 @@ export default function AdminUploadPage() {
     ];
     const example = [
       "CALL-0001",
-      "local:///absolute/path/audio.wav",
+      "local:///absolute/path/audio.opus",
       "first ASR transcript",
       "second ASR transcript",
       "",
@@ -435,7 +612,7 @@ export default function AdminUploadPage() {
         <div className="oa-card p-5">
           <h2 className="oa-title text-lg font-semibold">Upload Annotation Jobs</h2>
           <p className="oa-subtext mt-1 text-sm">
-            Upload Excel, map columns, validate row-level errors, and import tasks.
+            Upload manifests, map columns, validate row-level errors, and import tasks.
           </p>
         </div>
         <div className="rounded-xl border border-[#f0c8c8] bg-[#fff3f3] px-4 py-3 text-sm text-[#a13a3a]">
@@ -453,7 +630,7 @@ export default function AdminUploadPage() {
             <p className="text-xs font-semibold uppercase tracking-[0.16em] text-[#787390]">Admin Operations</p>
             <h2 className="oa-title mt-1 text-xl font-semibold">Upload Annotation Jobs</h2>
             <p className="oa-subtext mt-1 text-sm">
-              Upload Excel, map columns, validate row-level errors, and import tasks safely.
+              Upload manifests, map columns, validate row-level errors, and import tasks safely.
             </p>
           </div>
         </div>
@@ -664,12 +841,14 @@ export default function AdminUploadPage() {
                       <span className={`rounded-full px-2 py-0.5 text-xs font-semibold ${assignmentLoadClass(account.assignment_load)}`}>
                         {account.assignment_load}
                       </span>
-                      <p className="mt-1 text-xs text-[#6f6a88]">{account.open_assigned_task_count} open</p>
+                      <p className="mt-1 text-xs text-[#6f6a88]">
+                        {account.open_assigned_task_count} open / {formatDuration(account.open_assigned_duration_seconds)}
+                      </p>
                     </td>
                     <td className="px-3 py-2 text-xs text-[#4a4564]">
-                      <p>Assigned: {account.assigned_task_count}</p>
-                      <p>Completed: {account.completed_task_count}</p>
-                      <p>Approved: {account.approved_task_count}</p>
+                      <p>Assigned: {account.assigned_task_count} / {formatDuration(account.assigned_duration_seconds)}</p>
+                      <p>Completed: {account.completed_task_count} / {formatDuration(account.completed_duration_seconds)}</p>
+                      <p>Approved: {account.approved_task_count} / {formatDuration(account.approved_duration_seconds)}</p>
                     </td>
                     <td className="px-3 py-2 text-xs text-[#645f7d]">
                       {formatUserTimestamp(account.last_login_at, "No recorded login")}
@@ -804,8 +983,10 @@ export default function AdminUploadPage() {
         <div className="oa-card p-5">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
-              <h3 className="oa-title text-base font-semibold">Step 1: Upload Source File</h3>
-              <p className="oa-subtext mt-1 text-sm">Use `.xlsx` or `.xls` format exported from admin operations.</p>
+              <h3 className="oa-title text-base font-semibold">Step 1: Load Source File</h3>
+              <p className="oa-subtext mt-1 text-sm">
+                Use CSV, Excel, or Parquet from your browser or a backend-accessible path.
+              </p>
             </div>
             <button
               type="button"
@@ -816,31 +997,118 @@ export default function AdminUploadPage() {
             </button>
           </div>
 
-          <div className="oa-card-soft mt-4 border-dashed p-4">
-            <input
-              type="file"
-              accept=".xlsx,.xls"
-              onChange={(event) => setFile(event.target.files?.[0] ?? null)}
-              className="w-full text-sm text-[#5f5a79] file:mr-3 file:rounded-md file:border-0 file:bg-[#e9def6] file:px-3 file:py-1.5 file:text-sm file:font-medium file:text-[#3b315e] hover:file:bg-[#dcccf0]"
-            />
-            <p className="mt-2 text-xs text-[#7a7494]">{file ? `Selected: ${file.name}` : "No file selected yet."}</p>
+          <div className="mt-4 grid gap-3 lg:grid-cols-2">
+            <div className="oa-card-soft border-dashed p-4">
+              <p className="text-xs font-semibold uppercase tracking-[0.08em] text-[#6a6287]">Browser file</p>
+              <input
+                type="file"
+                accept=".csv,.xlsx,.xls,.parquet"
+                onChange={(event) => setFile(event.target.files?.[0] ?? null)}
+                className="mt-3 w-full text-sm text-[#5f5a79] file:mr-3 file:rounded-md file:border-0 file:bg-[#e9def6] file:px-3 file:py-1.5 file:text-sm file:font-medium file:text-[#3b315e] hover:file:bg-[#dcccf0]"
+              />
+              <p className="mt-2 text-xs text-[#7a7494]">{file ? `Selected: ${file.name}` : "No file selected yet."}</p>
+              <button
+                type="button"
+                onClick={handleUpload}
+                disabled={!file || busy}
+                className="oa-btn-primary mt-3 px-3.5 py-2 text-sm font-medium disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {busy ? "Processing..." : "Upload & Preview"}
+              </button>
+            </div>
+
+            <div className="oa-card-soft p-4">
+              <p className="text-xs font-semibold uppercase tracking-[0.08em] text-[#6a6287]">Server file path</p>
+              <input
+                value={sourcePath}
+                onChange={(event) => setSourcePath(event.target.value)}
+                className="oa-input mt-3"
+                placeholder="/mnt/amc-data/amc-runs/2022-full/outputs/shard-0/manifests/all_segments.parquet"
+              />
+              <div className="mt-3 grid grid-cols-1 gap-2 md:grid-cols-2 xl:grid-cols-5">
+                <label className="flex flex-col gap-1.5">
+                  <span className="text-xs font-medium text-[#676280]">Limit mode</span>
+                  <select
+                    value={sourceLimitMode}
+                    onChange={(event) => setSourceLimitMode(event.target.value as SourceLimitMode)}
+                    className="oa-select bg-white"
+                  >
+                    <option value="none">No limit</option>
+                    <option value="next_new_call_ids">Next new calls</option>
+                    <option value="call_ids">Call ID batch</option>
+                    <option value="rows">Row batch</option>
+                  </select>
+                </label>
+                <label className="flex flex-col gap-1.5">
+                  <span className="text-xs font-medium text-[#676280]">Batch size</span>
+                  <input
+                    value={sourceLimitValue}
+                    onChange={(event) => setSourceLimitValue(event.target.value)}
+                    className="oa-input bg-white"
+                    disabled={sourceLimitMode === "none"}
+                    inputMode="numeric"
+                    placeholder={sourceLimitMode === "none" ? "All" : sourceLimitMode === "rows" ? "100 rows" : "100 calls"}
+                  />
+                </label>
+                <label className="flex flex-col gap-1.5">
+                  <span className="text-xs font-medium text-[#676280]">Batch number</span>
+                  <input
+                    value={sourceBatchNumber}
+                    onChange={(event) => setSourceBatchNumber(event.target.value)}
+                    className="oa-input bg-white"
+                    disabled={sourceLimitMode === "none" || sourceLimitMode === "next_new_call_ids"}
+                    inputMode="numeric"
+                    placeholder={sourceLimitMode === "next_new_call_ids" ? "Auto" : "1"}
+                  />
+                </label>
+                {sourceLimitMode === "call_ids" || sourceLimitMode === "next_new_call_ids" ? (
+                  <>
+                    <label className="flex flex-col gap-1.5">
+                      <span className="text-xs font-medium text-[#676280]">Call ID column</span>
+                      <input
+                        value={sourceCallIdColumn}
+                        onChange={(event) => setSourceCallIdColumn(event.target.value)}
+                        className="oa-input bg-white"
+                        placeholder="call_id"
+                      />
+                    </label>
+                    {sourceLimitMode === "call_ids" ? (
+                      <label className="flex flex-col gap-1.5">
+                        <span className="text-xs font-medium text-[#676280]">Start after call ID</span>
+                        <input
+                          value={sourceStartAfterCallId}
+                          onChange={(event) => setSourceStartAfterCallId(event.target.value)}
+                          className="oa-input bg-white"
+                          placeholder="Optional exact resume"
+                        />
+                      </label>
+                    ) : null}
+                  </>
+                ) : null}
+              </div>
+              <p className="mt-2 text-xs text-[#7a7494]">
+                Path must be readable by the backend and inside `TASK_MANIFEST_IMPORT_ROOTS`. Use Next new calls with a
+                batch size like 100, 1000, or 10000 to skip call IDs already imported in this org and load the next N
+                calls automatically. Use row batch when the file has no call ID column.
+              </p>
+              <button
+                type="button"
+                onClick={handleSourcePathLoad}
+                disabled={!sourcePath.trim() || busy}
+                className="oa-btn-primary mt-3 px-3.5 py-2 text-sm font-medium disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {busy ? "Processing..." : "Load Path & Preview"}
+              </button>
+            </div>
           </div>
 
-          <div className="mt-4 flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={handleUpload}
-              disabled={!file || busy}
-              className="oa-btn-primary px-3.5 py-2 text-sm font-medium disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              {busy ? "Processing..." : "Upload & Preview"}
-            </button>
-            {uploadJobId ? (
+          {uploadJobId ? (
+            <div className="mt-4">
               <span className="rounded-md border border-[#e3d8f3] bg-[#f7f1ff] px-2.5 py-1 text-xs text-[#5e597a]">
                 Job: {uploadJobId}
               </span>
-            ) : null}
-          </div>
+            </div>
+          ) : null}
         </div>
 
         <div className="oa-card p-5">
@@ -849,10 +1117,10 @@ export default function AdminUploadPage() {
           <ul className="mt-3 space-y-2 text-sm text-[#403c5d]">
             <li className="oa-card-soft px-3 py-2">Ensure one unique ID per row.</li>
             <li className="oa-card-soft px-3 py-2">
-              Confirm `file_location` points to playable media.
+              Confirm mapped audio columns point to playable media.
             </li>
             <li className="oa-card-soft px-3 py-2">
-              Map at least one transcript source before validation.
+              For transcript correction, map at least one transcript source. For audio comparison, configure the org questionnaire first.
             </li>
           </ul>
         </div>
@@ -867,131 +1135,192 @@ export default function AdminUploadPage() {
             </span>
           </div>
 
+          <div className="oa-card-soft p-4">
+            <h4 className="text-sm font-semibold text-[#262240]">Import Mode</h4>
+            <div className="mt-3 grid gap-2 sm:grid-cols-2">
+              {[
+                {
+                  value: "TRANSCRIPT_CORRECTION" as const,
+                  label: "Transcript correction",
+                  description: "Import one audio file per task with ASR transcript sources for correction.",
+                },
+                {
+                  value: "AUDIO_COMPARISON" as const,
+                  label: "Audio comparison",
+                  description: "Import original and masked audio pairs, then collect questionnaire answers.",
+                },
+              ].map((option) => (
+                <button
+                  key={option.value}
+                  type="button"
+                  onClick={() => {
+                    setWorkflowType(option.value);
+                    setValidationResult(null);
+                    setImportResult(null);
+                    setImportJob(null);
+                  }}
+                  className={`rounded-xl border px-3 py-3 text-left transition ${
+                    workflowType === option.value
+                      ? "border-[#b895e7] bg-white text-[#251f44] shadow-[0_12px_28px_-24px_rgba(15,23,42,0.8)]"
+                      : "border-[#e5dbf2] bg-[#fbf8ff] text-[#5f5a79] hover:bg-white"
+                  }`}
+                >
+                  <span className="block text-sm font-semibold">{option.label}</span>
+                  <span className="mt-1 block text-xs leading-relaxed">{option.description}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
             <div className="oa-card-soft p-4">
               <h4 className="text-sm font-semibold text-[#262240]">Required Fields</h4>
               <div className="mt-3 grid grid-cols-1 gap-3">
                 <ColumnSelect label="ID Column" value={idColumn} columns={columns} onChange={setIdColumn} />
                 <ColumnSelect
-                  label="File Location Column"
+                  label={workflowType === "AUDIO_COMPARISON" ? "Original Audio Column" : "File Location Column"}
                   value={fileLocationColumn}
                   columns={columns}
                   onChange={setFileLocationColumn}
                 />
-                <ColumnSelect
-                  label="Final Transcript Column (Optional)"
-                  value={finalTranscriptColumn}
-                  columns={columns}
-                  onChange={setFinalTranscriptColumn}
-                  allowEmptyOption
-                  emptyOptionLabel="Leave empty (start final transcript blank)"
-                />
+                {workflowType === "AUDIO_COMPARISON" ? (
+                  <ColumnSelect
+                    label="Masked Audio Column"
+                    value={comparisonAudioColumn}
+                    columns={columns}
+                    onChange={setComparisonAudioColumn}
+                  />
+                ) : (
+                  <ColumnSelect
+                    label="Final Transcript Column (Optional)"
+                    value={finalTranscriptColumn}
+                    columns={columns}
+                    onChange={setFinalTranscriptColumn}
+                    allowEmptyOption
+                    emptyOptionLabel="Leave empty (start final transcript blank)"
+                  />
+                )}
               </div>
             </div>
 
-            <div className="oa-card-soft p-4">
-              <h4 className="text-sm font-semibold text-[#262240]">Optional Metadata</h4>
-              <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <ColumnSelect label="Notes" value={notesColumn} columns={columns} onChange={setNotesColumn} />
-                <ColumnSelect
-                  label="Speaker Gender"
-                  value={speakerGenderColumn}
-                  columns={columns}
-                  onChange={setSpeakerGenderColumn}
-                />
-                <ColumnSelect
-                  label="Speaker Role"
-                  value={speakerRoleColumn}
-                  columns={columns}
-                  onChange={setSpeakerRoleColumn}
-                />
-                <ColumnSelect label="Language" value={languageColumn} columns={columns} onChange={setLanguageColumn} />
-                <ColumnSelect label="Channel" value={channelColumn} columns={columns} onChange={setChannelColumn} />
-                <ColumnSelect label="Duration" value={durationColumn} columns={columns} onChange={setDurationColumn} />
-              </div>
-            </div>
-          </div>
-
-          <div className="oa-card-soft p-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h4 className="text-sm font-semibold text-[#262240]">Transcript Sources</h4>
-              <button
-                type="button"
-                onClick={() =>
-                  setTranscriptMaps((prev) => [
-                    ...prev,
-                    {
-                      source_key: "",
-                      source_label: "",
-                      column_name: ""
-                    }
-                  ])
-                }
-                className="oa-btn-secondary px-2.5 py-1.5 text-xs font-medium"
-              >
-                Add Source
-              </button>
-            </div>
-
-            <div className="mt-3 space-y-2">
-              {transcriptMaps.map((item, index) => (
-                <div
-                  key={`${item.source_key}-${index}`}
-                  className="grid grid-cols-1 gap-2 rounded-lg border border-[#e5dbf2] bg-white p-2 md:grid-cols-[1fr_1fr_1.2fr_auto]"
-                >
-                  <input
-                    value={item.source_key}
-                    onChange={(event) =>
-                      setTranscriptMaps((prev) =>
-                        prev.map((entry, entryIndex) =>
-                          entryIndex === index ? { ...entry, source_key: event.target.value } : entry
-                        )
-                      )
-                    }
-                    className="oa-input"
-                    placeholder="source_key"
+            {workflowType === "TRANSCRIPT_CORRECTION" ? (
+              <div className="oa-card-soft p-4">
+                <h4 className="text-sm font-semibold text-[#262240]">Optional Metadata</h4>
+                <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <ColumnSelect label="Notes" value={notesColumn} columns={columns} onChange={setNotesColumn} />
+                  <ColumnSelect
+                    label="Speaker Gender"
+                    value={speakerGenderColumn}
+                    columns={columns}
+                    onChange={setSpeakerGenderColumn}
                   />
-                  <input
-                    value={item.source_label}
-                    onChange={(event) =>
-                      setTranscriptMaps((prev) =>
-                        prev.map((entry, entryIndex) =>
-                          entryIndex === index ? { ...entry, source_label: event.target.value } : entry
-                        )
-                      )
-                    }
-                    className="oa-input"
-                    placeholder="source_label"
+                  <ColumnSelect
+                    label="Speaker Role"
+                    value={speakerRoleColumn}
+                    columns={columns}
+                    onChange={setSpeakerRoleColumn}
                   />
-                  <select
-                    value={item.column_name}
-                    onChange={(event) =>
-                      setTranscriptMaps((prev) =>
-                        prev.map((entry, entryIndex) =>
-                          entryIndex === index ? { ...entry, column_name: event.target.value } : entry
-                        )
-                      )
-                    }
-                    className="oa-select"
-                  >
-                    <option value="">Select transcript column</option>
-                    {columns.map((column) => (
-                      <option key={column} value={column}>
-                        {column}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    onClick={() => setTranscriptMaps((prev) => prev.filter((_, entryIndex) => entryIndex !== index))}
-                    className="rounded-lg border border-[#f0c8c8] bg-white px-3 py-2 text-xs font-medium text-[#a13a3a] transition hover:bg-[#fff4f4]"
-                  >
-                    Remove
-                  </button>
+                  <ColumnSelect label="Language" value={languageColumn} columns={columns} onChange={setLanguageColumn} />
+                  <ColumnSelect label="Channel" value={channelColumn} columns={columns} onChange={setChannelColumn} />
+                  <ColumnSelect label="Duration" value={durationColumn} columns={columns} onChange={setDurationColumn} />
                 </div>
-              ))}
-            </div>
+              </div>
+            ) : (
+              <div className="oa-card-soft p-4">
+                <h4 className="text-sm font-semibold text-[#262240]">Questionnaire Requirement</h4>
+                <p className="mt-2 text-sm leading-relaxed text-[#5f5a79]">
+                  Audio comparison imports use the active questionnaire configured on the Organizations page. Each task stores
+                  a snapshot so future edits do not change already imported work.
+                </p>
+                <p className="mt-3 rounded-lg border border-[#e3d8f3] bg-white px-3 py-2 text-xs text-[#605a7e]">
+                  Extra manifest columns are kept in the original row for audit/export context.
+                </p>
+              </div>
+            )}
           </div>
+
+          {workflowType === "TRANSCRIPT_CORRECTION" ? (
+            <div className="oa-card-soft p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h4 className="text-sm font-semibold text-[#262240]">Transcript Sources</h4>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setTranscriptMaps((prev) => [
+                      ...prev,
+                      {
+                        source_key: "",
+                        source_label: "",
+                        column_name: ""
+                      }
+                    ])
+                  }
+                  className="oa-btn-secondary px-2.5 py-1.5 text-xs font-medium"
+                >
+                  Add Source
+                </button>
+              </div>
+
+              <div className="mt-3 space-y-2">
+                {transcriptMaps.map((item, index) => (
+                  <div
+                    key={`${item.source_key}-${index}`}
+                    className="grid grid-cols-1 gap-2 rounded-lg border border-[#e5dbf2] bg-white p-2 md:grid-cols-[1fr_1fr_1.2fr_auto]"
+                  >
+                    <input
+                      value={item.source_key}
+                      onChange={(event) =>
+                        setTranscriptMaps((prev) =>
+                          prev.map((entry, entryIndex) =>
+                            entryIndex === index ? { ...entry, source_key: event.target.value } : entry
+                          )
+                        )
+                      }
+                      className="oa-input"
+                      placeholder="source_key"
+                    />
+                    <input
+                      value={item.source_label}
+                      onChange={(event) =>
+                        setTranscriptMaps((prev) =>
+                          prev.map((entry, entryIndex) =>
+                            entryIndex === index ? { ...entry, source_label: event.target.value } : entry
+                          )
+                        )
+                      }
+                      className="oa-input"
+                      placeholder="source_label"
+                    />
+                    <select
+                      value={item.column_name}
+                      onChange={(event) =>
+                        setTranscriptMaps((prev) =>
+                          prev.map((entry, entryIndex) =>
+                            entryIndex === index ? { ...entry, column_name: event.target.value } : entry
+                          )
+                        )
+                      }
+                      className="oa-select"
+                    >
+                      <option value="">Select transcript column</option>
+                      {columns.map((column) => (
+                        <option key={column} value={column}>
+                          {column}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => setTranscriptMaps((prev) => prev.filter((_, entryIndex) => entryIndex !== index))}
+                      className="rounded-lg border border-[#f0c8c8] bg-white px-3 py-2 text-xs font-medium text-[#a13a3a] transition hover:bg-[#fff4f4]"
+                    >
+                      Remove
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : null}
 
           <div className="flex flex-wrap items-center gap-2 border-t border-[#ece3f7] pt-4">
             <button

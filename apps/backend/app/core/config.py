@@ -25,6 +25,10 @@ class Settings(BaseSettings):
         default="postgresql+psycopg://outcomes_user:outcomes_password@localhost:5432/outcomes_annotator",
         alias="DATABASE_URL",
     )
+    database_pool_size: int = Field(default=5, ge=1, le=100, alias="DATABASE_POOL_SIZE")
+    database_max_overflow: int = Field(default=10, ge=0, le=100, alias="DATABASE_MAX_OVERFLOW")
+    database_pool_timeout: float = Field(default=10, gt=0, le=120, alias="DATABASE_POOL_TIMEOUT")
+    metrics_snapshot_ttl_seconds: float = Field(default=15, ge=0, le=60, alias="METRICS_SNAPSHOT_TTL_SECONDS")
     jwt_secret_key: str = Field(default="dev-secret", alias="JWT_SECRET_KEY")
     jwt_refresh_secret_key: str = Field(default="dev-refresh-secret", alias="JWT_REFRESH_SECRET_KEY")
     token_expire_minutes: int = Field(default=30, alias="TOKEN_EXPIRE_MINUTES")
@@ -50,9 +54,21 @@ class Settings(BaseSettings):
     abandoned_upload_cleanup_hours: int = Field(default=24, alias="ABANDONED_UPLOAD_CLEANUP_HOURS")
     failed_job_output_cleanup_hours: int = Field(default=24, alias="FAILED_JOB_OUTPUT_CLEANUP_HOURS")
     export_file_cleanup_hours: int = Field(default=168, alias="EXPORT_FILE_CLEANUP_HOURS")
+    task_manifest_import_roots: str = Field(default="", alias="TASK_MANIFEST_IMPORT_ROOTS")
+    activity_report_timezone: str = Field(default="Asia/Kolkata", alias="ACTIVITY_REPORT_TIMEZONE")
     pii_ml_detection_enabled: bool = Field(default=False, alias="PII_ML_DETECTION_ENABLED")
     pii_model_preload_enabled: bool = Field(default=False, alias="PII_MODEL_PRELOAD_ENABLED")
     hiring_audio_import_roots: str = Field(default="", alias="HIRING_AUDIO_IMPORT_ROOTS")
+    hiring_audio_import_max_files: int = Field(default=5000, alias="HIRING_AUDIO_IMPORT_MAX_FILES")
+    hiring_audio_import_min_free_bytes: int = Field(
+        default=1_073_741_824,
+        alias="HIRING_AUDIO_IMPORT_MIN_FREE_BYTES",
+    )
+    deepgram_api_key: str = Field(default="", alias="DEEPGRAM_API_KEY")
+    deepgram_api_url: str = Field(default="https://api.deepgram.com/v1/listen", alias="DEEPGRAM_API_URL")
+    deepgram_model: str = Field(default="nova-3", alias="DEEPGRAM_MODEL")
+    deepgram_timeout_seconds: int = Field(default=120, alias="DEEPGRAM_TIMEOUT_SECONDS")
+    hiring_deepgram_reference_max_files: int = Field(default=2500, alias="HIRING_DEEPGRAM_REFERENCE_MAX_FILES")
 
     @field_validator("database_url", mode="before")
     @classmethod
@@ -96,6 +112,10 @@ class Settings(BaseSettings):
         path = Path(self.upload_dir)
         path.mkdir(parents=True, exist_ok=True)
         return path
+
+    @property
+    def task_manifest_import_root_list(self) -> list[Path]:
+        return [Path(value.strip()).expanduser() for value in self.task_manifest_import_roots.split(",") if value.strip()]
 
     @property
     def hiring_audio_import_root_list(self) -> list[Path]:

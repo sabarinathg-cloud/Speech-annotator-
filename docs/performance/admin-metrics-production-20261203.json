@@ -1,0 +1,251 @@
+{
+  "initial_comparison": {
+    "organization": "IRIS 16",
+    "times": {
+      "before": 63.412250719964504,
+      "after": 11.433913830667734
+    },
+    "identical_metric_sections": true,
+    "different_section_names": []
+  },
+  "final_equivalence": {
+    "times": {
+      "reference_with_native_distance": 27.082511726766825,
+      "optimized": 6.3372189197689295,
+      "optimized_repeat": 7.273671228438616
+    },
+    "metric_section_differences": {
+      "optimized": [],
+      "optimized_repeat": []
+    },
+    "task_count": 39092,
+    "source_pairs": 110973
+  },
+  "candidate_http": {
+    "mode": "candidate",
+    "metrics_cold_seconds": 7.881719039753079,
+    "metrics_warm_seconds": 0.0056144557893276215,
+    "same_snapshot": true,
+    "total_tasks": 39092,
+    "scored_pairs": 110973,
+    "mixed_requests": [
+      {
+        "path": "/metrics/admin?status=Completed",
+        "status": 200,
+        "seconds": 7.232506951317191
+      },
+      {
+        "path": "/metrics/admin?status=Completed",
+        "status": 200,
+        "seconds": 7.232760049402714
+      },
+      {
+        "path": "/metrics/admin?status=Completed",
+        "status": 200,
+        "seconds": 7.240237584337592
+      },
+      {
+        "path": "/metrics/admin?status=Completed",
+        "status": 200,
+        "seconds": 7.238912055268884
+      },
+      {
+        "path": "/tasks?page=1&page_size=25",
+        "status": 200,
+        "seconds": 0.18138163909316063
+      },
+      {
+        "path": "/tasks?page=200&page_size=25",
+        "status": 200,
+        "seconds": 0.23881866410374641
+      },
+      {
+        "path": "/tasks?page=1500&page_size=25",
+        "status": 200,
+        "seconds": 0.23213780485093594
+      },
+      {
+        "path": "/tasks?page=1&page_size=25",
+        "status": 200,
+        "seconds": 0.1777867879718542
+      },
+      {
+        "path": "/tasks?page=200&page_size=25",
+        "status": 200,
+        "seconds": 0.06894203461706638
+      },
+      {
+        "path": "/tasks?page=1500&page_size=25",
+        "status": 200,
+        "seconds": 0.25043940730392933
+      },
+      {
+        "path": "/tasks?page=1&page_size=25",
+        "status": 200,
+        "seconds": 0.1872036401182413
+      },
+      {
+        "path": "/tasks?page=200&page_size=25",
+        "status": 200,
+        "seconds": 0.14264022186398506
+      }
+    ],
+    "queue_max_seconds": 0.25043940730392933,
+    "queue_median_seconds": 0.18429263960570097,
+    "people_activity_status": 200,
+    "people_activity_seconds": 0.3847113102674484,
+    "frontend": [
+      {
+        "path": "/login",
+        "status": 200,
+        "seconds_with_assets": 0.04742079973220825,
+        "assets": 9,
+        "asset_failures": 0
+      },
+      {
+        "path": "/tasks",
+        "status": 200,
+        "seconds_with_assets": 0.01692238077521324,
+        "assets": 11,
+        "asset_failures": 0
+      },
+      {
+        "path": "/admin/metrics",
+        "status": 200,
+        "seconds_with_assets": 0.014321628957986832,
+        "assets": 11,
+        "asset_failures": 0
+      },
+      {
+        "path": "/admin/people-activity",
+        "status": 200,
+        "seconds_with_assets": 0.01348179206252098,
+        "assets": 11,
+        "asset_failures": 0
+      },
+      {
+        "path": "/admin/upload",
+        "status": 200,
+        "seconds_with_assets": 0.014614265412092209,
+        "assets": 11,
+        "asset_failures": 0
+      }
+    ]
+  },
+  "production_http": {
+    "mode": "production",
+    "metrics_cold_seconds": 7.6945199854671955,
+    "metrics_warm_seconds": 0.021250149235129356,
+    "same_snapshot": true,
+    "total_tasks": 39092,
+    "scored_pairs": 110973,
+    "mixed_requests": [
+      {
+        "path": "/metrics/admin?status=Completed",
+        "status": 200,
+        "seconds": 7.29632493108511
+      },
+      {
+        "path": "/metrics/admin?status=Completed",
+        "status": 200,
+        "seconds": 7.306102752685547
+      },
+      {
+        "path": "/metrics/admin?status=Completed",
+        "status": 200,
+        "seconds": 7.296873277053237
+      },
+      {
+        "path": "/metrics/admin?status=Completed",
+        "status": 200,
+        "seconds": 7.304055955260992
+      },
+      {
+        "path": "/tasks?page=1&page_size=25",
+        "status": 200,
+        "seconds": 0.16602828167378902
+      },
+      {
+        "path": "/tasks?page=200&page_size=25",
+        "status": 200,
+        "seconds": 0.1599560733884573
+      },
+      {
+        "path": "/tasks?page=1500&page_size=25",
+        "status": 200,
+        "seconds": 0.2590361684560776
+      },
+      {
+        "path": "/tasks?page=1&page_size=25",
+        "status": 200,
+        "seconds": 0.1612787563353777
+      },
+      {
+        "path": "/tasks?page=200&page_size=25",
+        "status": 200,
+        "seconds": 0.09519379585981369
+      },
+      {
+        "path": "/tasks?page=1500&page_size=25",
+        "status": 200,
+        "seconds": 0.279978659003973
+      },
+      {
+        "path": "/tasks?page=1&page_size=25",
+        "status": 200,
+        "seconds": 0.08477570116519928
+      },
+      {
+        "path": "/tasks?page=200&page_size=25",
+        "status": 200,
+        "seconds": 0.31185090728104115
+      }
+    ],
+    "queue_max_seconds": 0.31185090728104115,
+    "queue_median_seconds": 0.16365351900458336,
+    "people_activity_status": 200,
+    "people_activity_seconds": 0.390245895832777,
+    "frontend": [
+      {
+        "path": "/login",
+        "status": 200,
+        "seconds_with_assets": 0.15611149556934834,
+        "assets": 9,
+        "asset_failures": 0
+      },
+      {
+        "path": "/tasks",
+        "status": 200,
+        "seconds_with_assets": 0.18847768753767014,
+        "assets": 11,
+        "asset_failures": 0
+      },
+      {
+        "path": "/admin/metrics",
+        "status": 200,
+        "seconds_with_assets": 0.17234026454389095,
+        "assets": 11,
+        "asset_failures": 0
+      },
+      {
+        "path": "/admin/people-activity",
+        "status": 200,
+        "seconds_with_assets": 0.18203180469572544,
+        "assets": 11,
+        "asset_failures": 0
+      },
+      {
+        "path": "/admin/upload",
+        "status": 200,
+        "seconds_with_assets": 0.1791915874928236,
+        "assets": 11,
+        "asset_failures": 0
+      }
+    ]
+  },
+  "deployed_commit": "50a8bda57a3179ae7f2f1ecc5b943de96390667e",
+  "live_navigation_check": {
+    "pending_cases_checked": 20,
+    "valid_next_cases": 20
+  }
+}

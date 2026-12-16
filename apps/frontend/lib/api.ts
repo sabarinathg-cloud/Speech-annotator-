@@ -1,12 +1,24 @@
 import type {
   AdminUser,
   AdminMetricsResponse,
+  DeliveryMetricsResponse,
+  TaskProgressResponse,
+  ActivityHeartbeatRequest,
+  ActivityHeartbeatResponse,
   AudioMaskInterval,
   AudioMaskMode,
+  BulkAutoBalanceRequest,
+  BulkAutoBalanceResponse,
+  BulkCallSplitRequest,
+  BulkCallSplitResponse,
+  ChangePasswordRequest,
+  ChangePasswordResponse,
   ClientSecurityAction,
   ColumnMappingRequest,
   DetectPIIResponse,
   HiringAdminAssignmentReview,
+  HiringAudioBucketListResponse,
+  HiringAssessmentDeleteResponse,
   HiringAssessmentDetail,
   HiringAssessmentListResponse,
   HiringAssignmentInviteResponse,
@@ -14,6 +26,7 @@ import type {
   HiringAssignmentSummary,
   HiringAuditEventListResponse,
   HiringCandidateAssignmentDetail,
+  HiringDeepgramReferenceResult,
   HiringDecision,
   HiringImportResponse,
   HiringMetadataField,
@@ -22,6 +35,15 @@ import type {
   HiringRubricField,
   HiringSubmissionValidationStatus,
   JobStatus,
+  Organization,
+  OrganizationDeleteResponse,
+  OrganizationListResponse,
+  OrganizationMemberListResponse,
+  OrganizationQuestionnaire,
+  OrganizationQuestionnaireUpsertRequest,
+  OrganizationSettings,
+  PeopleActivityHourlyResponse,
+  PeopleActivityResponse,
   PIIAnnotation,
   PIILabel,
   PIILabelCreateRequest,
@@ -29,6 +51,8 @@ import type {
   Role,
   SecurityAuditEventListResponse,
   SecurityAuditEvent,
+  QuestionnaireAnswers,
+  TaskAudioGroup,
   TaskAudioAlignmentResponse,
   TaskDetail,
   TaskListResponse,
@@ -41,7 +65,7 @@ import type {
 } from "@outcomes/shared-types";
 
 import { resolveApiBaseUrl } from "@/lib/api-config";
-import { clearSession, readSession, writeSession } from "@/lib/session";
+import { clearSession, readActiveOrganizationId, readSession, writeSession } from "@/lib/session";
 
 function apiUrl(path: string): string {
   return `${resolveApiBaseUrl()}${path}`;
@@ -59,16 +83,22 @@ export class APIError extends Error {
   }
 }
 
-async function request<T>(path: string, init: RequestInit = {}, token?: string, allowRefresh = true): Promise<T> {
-  const { response, payload } = await performRequest(path, init, token);
+async function request<T>(
+  path: string,
+  init: RequestInit = {},
+  token?: string,
+  allowRefresh = true,
+  organizationScoped = true
+): Promise<T> {
+  const { response, payload } = await performRequest(path, init, token, organizationScoped);
   if (!response.ok) {
     if (response.status === 401 && token && allowRefresh && path !== "/auth/refresh") {
-      const refreshed = await refreshStoredSession();
+      const refreshed = await refreshStoredSession(token);
       if (refreshed) {
-        return request<T>(path, init, refreshed.access_token, false);
+        return request<T>(path, init, refreshed.access_token, false, organizationScoped);
       }
     }
-    const message = extractErrorMessage(payload, response.statusText);
+    const message = extractErrorMessage(payload, response.statusText || `HTTP ${response.status}`);
     throw new APIError(message, response.status, payload);
   }
   return payload as T;
@@ -77,7 +107,8 @@ async function request<T>(path: string, init: RequestInit = {}, token?: string, 
 async function performRequest(
   path: string,
   init: RequestInit = {},
-  token?: string
+  token?: string,
+  organizationScoped = true
 ): Promise<{ response: Response; payload: unknown }> {
   const headers = new Headers(init.headers || {});
   if (!headers.has("Content-Type") && !(init.body instanceof FormData)) {
@@ -85,6 +116,10 @@ async function performRequest(
   }
   if (token) {
     headers.set("Authorization", `Bearer ${token}`);
+    const organizationId = organizationScoped ? activeOrganizationHeaderValue() : null;
+    if (organizationId && !headers.has("X-Organization-ID")) {
+      headers.set("X-Organization-ID", organizationId);
+    }
   }
   const response = await fetch(apiUrl(path), { ...init, headers });
   const text = await response.text();
@@ -105,18 +140,20 @@ async function performRequest(
 async function requestBlob(
   path: string,
   token: string,
-  allowRefresh = true
+  allowRefresh = true,
+  organizationScoped = true
 ): Promise<{ blob: Blob; filename: string | null }> {
-  const response = await fetch(apiUrl(path), {
-    headers: {
-      Authorization: `Bearer ${token}`,
-    },
-  });
+  const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
+  const organizationId = organizationScoped ? activeOrganizationHeaderValue() : null;
+  if (organizationId) {
+    headers["X-Organization-ID"] = organizationId;
+  }
+  const response = await fetch(apiUrl(path), { headers });
   if (!response.ok) {
     if (response.status === 401 && allowRefresh) {
-      const refreshed = await refreshStoredSession();
+      const refreshed = await refreshStoredSession(token);
       if (refreshed) {
-        return requestBlob(path, refreshed.access_token, false);
+        return requestBlob(path, refreshed.access_token, false, organizationScoped);
       }
     }
     let payload: unknown = null;
@@ -128,7 +165,11 @@ async function requestBlob(
         payload = text;
       }
     }
-    throw new APIError(extractErrorMessage(payload, response.statusText), response.status, payload);
+    throw new APIError(
+      extractErrorMessage(payload, response.statusText || `HTTP ${response.status}`),
+      response.status,
+      payload
+    );
   }
   return {
     blob: await response.blob(),
@@ -142,28 +183,84 @@ function filenameFromContentDisposition(value: string | null): string | null {
   return filenameMatch?.[1] ?? null;
 }
 
-async function refreshStoredSession(): Promise<TokenResponse | null> {
+function activeOrganizationHeaderValue(): string | null {
+  const stored = readActiveOrganizationId();
+  if (stored) return stored;
   const session = readSession();
-  if (!session.refreshToken) {
-    clearSession();
-    return null;
+  const activeOrganizations = (session.user?.organizations ?? []).filter((organization) => organization.is_active);
+  if (session.user?.default_organization_id && activeOrganizations.some((organization) => organization.id === session.user?.default_organization_id)) {
+    return session.user.default_organization_id;
   }
+  return activeOrganizations[0]?.id ?? null;
+}
 
+// Retain the last successful attempt so a late 401 can reuse its result.
+// The result is usable only while its tokens still match the stored session.
+let sessionRefresh: { accessToken: string; refreshToken: string; promise: Promise<TokenResponse | null> } | null = null;
+
+async function refreshStoredSession(failedAccessToken: string): Promise<TokenResponse | null> {
+  const session = readSession();
+  let attempt = sessionRefresh;
+  if (!attempt || attempt.accessToken !== failedAccessToken ||
+      (session.accessToken === failedAccessToken && session.refreshToken !== attempt.refreshToken)) {
+    if (session.accessToken !== failedAccessToken || !session.refreshToken) return null;
+    attempt = {
+      accessToken: failedAccessToken,
+      refreshToken: session.refreshToken,
+      promise: performSessionRefresh(failedAccessToken, session.refreshToken),
+    };
+    sessionRefresh = attempt;
+  }
   try {
-    const data = await request<TokenResponse>(
+    const refreshed = await attempt.promise;
+    const current = readSession();
+    if (!refreshed && sessionRefresh === attempt) sessionRefresh = null;
+    return refreshed && current.accessToken === refreshed.access_token && current.refreshToken === refreshed.refresh_token
+      ? refreshed
+      : null;
+  } catch (error) {
+    if (sessionRefresh === attempt) sessionRefresh = null;
+    throw error;
+  }
+}
+
+async function performSessionRefresh(accessToken: string, refreshToken: string): Promise<TokenResponse | null> {
+  const controller = new AbortController();
+  let timeout: ReturnType<typeof setTimeout>;
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timeout = setTimeout(() => {
+      const error = new APIError("Session refresh timed out. Please retry.", 504, null);
+      reject(error);
+      controller.abort(error);
+    }, 10_000);
+  });
+  const sessionUnchanged = () => {
+    const current = readSession();
+    return current.accessToken === accessToken && current.refreshToken === refreshToken;
+  };
+  try {
+    const data = await Promise.race([deadline, request<TokenResponse>(
       "/auth/refresh",
       {
         method: "POST",
-        body: JSON.stringify({ refresh_token: session.refreshToken }),
+        body: JSON.stringify({ refresh_token: refreshToken }),
+        signal: controller.signal,
       },
       undefined,
       false
-    );
+    )]);
+    if (!sessionUnchanged()) return null;
     writeSession(data.access_token, data.refresh_token, data.user);
     return data;
-  } catch {
-    clearSession();
-    return null;
+  } catch (error) {
+    if (error instanceof APIError && (error.status === 401 || error.status === 403)) {
+      if (sessionUnchanged()) clearSession();
+      return null;
+    }
+    // A busy server or network failure is not an invalid login.
+    throw error;
+  } finally {
+    clearTimeout(timeout!);
   }
 }
 
@@ -175,7 +272,34 @@ function extractErrorMessage(payload: unknown, fallback: string): string {
       if (typeof message === "string" && message.trim()) return message;
     }
     if (typeof detail === "string" && detail.trim()) return detail;
-    if (Array.isArray(detail) && detail.length > 0) return "Request validation failed";
+    if (Array.isArray(detail) && detail.length > 0) {
+      const messages = detail
+        .map((item) => {
+          if (!item || typeof item !== "object") return "";
+          const validation = item as { loc?: unknown; msg?: unknown };
+          const location = Array.isArray(validation.loc)
+            ? validation.loc
+                .filter((part) => part !== "body" && part !== "query" && part !== "path")
+                .map(String)
+                .join(".")
+            : "";
+          const message = typeof validation.msg === "string" ? validation.msg : "";
+          if (!message) return "";
+          return location ? `${location}: ${message}` : message;
+        })
+        .filter(Boolean)
+        .slice(0, 3);
+      return messages.length ? messages.join("; ") : "Request validation failed";
+    }
+  }
+  if (typeof payload === "string" && payload.trim()) {
+    const cleaned = payload
+      .replace(/<script[\s\S]*?<\/script>/gi, "")
+      .replace(/<style[\s\S]*?<\/style>/gi, "")
+      .replace(/<[^>]+>/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    return (cleaned || payload.trim()).slice(0, 240);
   }
   return fallback || "Request failed";
 }
@@ -196,8 +320,8 @@ export async function refreshSession(refreshToken: string): Promise<TokenRespons
   );
 }
 
-export async function fetchCurrentUser(token: string): Promise<User> {
-  return request<User>("/auth/me", { method: "GET" }, token);
+export async function fetchCurrentUser(token: string, options?: { sessionCheck: boolean }): Promise<User> {
+  return request<User>(options?.sessionCheck ? "/auth/me?session_check=true" : "/auth/me", { method: "GET" }, token);
 }
 
 export async function acknowledgeConfidentiality(token: string): Promise<TokenResponse> {
@@ -206,6 +330,17 @@ export async function acknowledgeConfidentiality(token: string): Promise<TokenRe
     { method: "POST" },
     token,
     false
+  );
+}
+
+export async function changeOwnPassword(
+  token: string,
+  payload: ChangePasswordRequest
+): Promise<ChangePasswordResponse> {
+  return request<ChangePasswordResponse>(
+    "/auth/change-password",
+    { method: "POST", body: JSON.stringify(payload) },
+    token
   );
 }
 
@@ -221,6 +356,7 @@ export async function fetchTasks(
     dateTo?: string;
     page?: number;
     pageSize?: number;
+    signal?: AbortSignal;
   }
 ): Promise<TaskListResponse> {
   const query = new URLSearchParams();
@@ -233,11 +369,38 @@ export async function fetchTasks(
   if (params.dateTo) query.set("date_to", params.dateTo);
   if (params.page) query.set("page", String(params.page));
   if (params.pageSize) query.set("page_size", String(params.pageSize));
-  return request<TaskListResponse>(`/tasks?${query.toString()}`, { method: "GET" }, token);
+  const controller = new AbortController();
+  const cancel = () => controller.abort(params.signal?.reason);
+  if (params.signal?.aborted) cancel();
+  else params.signal?.addEventListener("abort", cancel, { once: true });
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, 30_000);
+  let onAbort: () => void = () => {};
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(controller.signal.reason);
+    controller.signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    if (controller.signal.aborted) throw controller.signal.reason;
+    return await Promise.race([
+      request<TaskListResponse>(`/tasks?${query.toString()}`, { method: "GET", signal: controller.signal }, token),
+      aborted,
+    ]);
+  } catch (error) {
+    if (timedOut) throw new APIError("Loading tasks timed out. Please retry or narrow your filters.", 504, null);
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    controller.signal.removeEventListener("abort", onAbort);
+    params.signal?.removeEventListener("abort", cancel);
+  }
 }
 
-export async function fetchTask(token: string, taskId: string): Promise<TaskDetail> {
-  return request<TaskDetail>(`/tasks/${taskId}`, { method: "GET" }, token);
+export async function fetchTask(token: string, taskId: string, signal?: AbortSignal): Promise<TaskDetail> {
+  return request<TaskDetail>(`/tasks/${taskId}`, { method: "GET", signal }, token);
 }
 
 export async function fetchNextTask(token: string): Promise<{ task_id: string | null }> {
@@ -291,11 +454,40 @@ export async function maskTaskPIIAudio(
 
 export async function fetchAudioURL(
   token: string,
-  taskId: string
+  taskId: string,
+  signal?: AbortSignal
 ): Promise<{ url: string; expires_in_seconds: number }> {
   return request<{ url: string; expires_in_seconds: number }>(
     `/tasks/${taskId}/audio-url`,
+    { method: "GET", signal },
+    token
+  );
+}
+
+export async function fetchComparisonAudioURL(
+  token: string,
+  taskId: string,
+  kind: "original" | "masked"
+): Promise<{ url: string; expires_in_seconds: number }> {
+  return request<{ url: string; expires_in_seconds: number }>(
+    `/tasks/${taskId}/comparison-audio-url?kind=${kind}`,
     { method: "GET" },
+    token
+  );
+}
+
+export async function fetchTaskAudioGroup(token: string, taskId: string, signal?: AbortSignal): Promise<TaskAudioGroup> {
+  return request<TaskAudioGroup>(`/tasks/${taskId}/audio-group`, { method: "GET", signal }, token);
+}
+
+export async function saveTaskAudioGroupFullTranscript(
+  token: string,
+  taskId: string,
+  payload: { transcript: string; review_version: number | null }
+): Promise<TaskAudioGroup> {
+  return request<TaskAudioGroup>(
+    `/tasks/${taskId}/audio-group/full-transcript`,
+    { method: "PATCH", body: JSON.stringify(payload) },
     token
   );
 }
@@ -394,6 +586,23 @@ export async function patchPII(
   );
 }
 
+export async function patchQuestionnaireAnswers(
+  token: string,
+  taskId: string,
+  payload: {
+    version: number;
+    questionnaire_answers: QuestionnaireAnswers;
+    status?: TaskStatus | null;
+    comment?: string | null;
+  }
+): Promise<{ task: TaskDetail }> {
+  return request<{ task: TaskDetail }>(
+    `/tasks/${taskId}/questionnaire-answers`,
+    { method: "PATCH", body: JSON.stringify(payload) },
+    token
+  );
+}
+
 export async function detectTaskPII(
   token: string,
   transcript: string,
@@ -429,6 +638,18 @@ export async function patchTaskAssignee(
   );
 }
 
+export async function createTaskAssignmentCopy(
+  token: string,
+  taskId: string,
+  payload: { version: number; assignee_id: string }
+): Promise<{ task: TaskDetail }> {
+  return request<{ task: TaskDetail }>(
+    `/tasks/${taskId}/assignment-copy`,
+    { method: "POST", body: JSON.stringify(payload) },
+    token
+  );
+}
+
 export async function patchTaskDueDate(
   token: string,
   taskId: string,
@@ -447,6 +668,39 @@ export async function bulkAssignTasks(
 ): Promise<{ updated: Array<{ task: TaskDetail }>; errors: Array<{ task_id: string; status_code: number; message: string }> }> {
   return request(
     "/tasks/bulk-assignee",
+    { method: "POST", body: JSON.stringify({ assignments }) },
+    token
+  );
+}
+
+export async function bulkAutoBalanceTasks(
+  token: string,
+  payload: BulkAutoBalanceRequest
+): Promise<BulkAutoBalanceResponse> {
+  return request(
+    "/tasks/bulk-auto-balance",
+    { method: "POST", body: JSON.stringify(payload) },
+    token
+  );
+}
+
+export async function bulkCallSplitTasks(
+  token: string,
+  payload: BulkCallSplitRequest
+): Promise<BulkCallSplitResponse> {
+  return request(
+    "/tasks/bulk-call-split",
+    { method: "POST", body: JSON.stringify(payload) },
+    token
+  );
+}
+
+export async function bulkCreateTaskAssignmentCopies(
+  token: string,
+  assignments: Array<{ task_id: string; version: number; assignee_id: string }>
+): Promise<{ created: Array<{ task: TaskDetail }>; errors: Array<{ task_id: string; status_code: number; message: string }> }> {
+  return request(
+    "/tasks/bulk-assignment-copies",
     { method: "POST", body: JSON.stringify({ assignments }) },
     token
   );
@@ -498,18 +752,110 @@ export async function fetchUsers(
     search?: string | null;
     role?: Role | "all" | null;
     status?: UserStatusFilter | null;
+    scope?: "organization" | "all";
   } = {}
 ): Promise<{ items: AdminUser[] }> {
   const query = new URLSearchParams();
   if (params.search) query.set("search", params.search);
   if (params.role && params.role !== "all") query.set("role", params.role);
   if (params.status && params.status !== "all") query.set("status", params.status);
+  if (params.scope) query.set("scope", params.scope);
   const suffix = query.toString();
   return request<{ items: AdminUser[] }>(`/users${suffix ? `?${suffix}` : ""}`, { method: "GET" }, token);
 }
 
-export async function fetchPIILabels(token: string): Promise<{ items: PIILabel[] }> {
-  return request<{ items: PIILabel[] }>("/pii-labels", { method: "GET" }, token);
+export async function fetchOrganizations(token: string): Promise<OrganizationListResponse> {
+  return request<OrganizationListResponse>("/organizations", { method: "GET" }, token);
+}
+
+export async function createOrganization(
+  token: string,
+  payload: Partial<OrganizationSettings> & { name: string; slug?: string | null; is_active?: boolean }
+): Promise<Organization> {
+  return request<Organization>("/organizations", { method: "POST", body: JSON.stringify(payload) }, token);
+}
+
+export async function updateOrganization(
+  token: string,
+  organizationId: string,
+  payload: Partial<OrganizationSettings> & { name?: string; slug?: string | null; is_active?: boolean }
+): Promise<Organization> {
+  return request<Organization>(
+    `/organizations/${organizationId}`,
+    { method: "PATCH", body: JSON.stringify(payload) },
+    token
+  );
+}
+
+export async function deleteOrganization(
+  token: string,
+  organizationId: string,
+  confirmSlug: string
+): Promise<OrganizationDeleteResponse> {
+  const query = new URLSearchParams({ confirm_slug: confirmSlug });
+  return request<OrganizationDeleteResponse>(
+    `/organizations/${organizationId}?${query.toString()}`,
+    { method: "DELETE" },
+    token
+  );
+}
+
+export async function fetchOrganizationMembers(
+  token: string,
+  organizationId: string
+): Promise<OrganizationMemberListResponse> {
+  return request<OrganizationMemberListResponse>(`/organizations/${organizationId}/members`, { method: "GET" }, token);
+}
+
+export async function addOrganizationMember(
+  token: string,
+  organizationId: string,
+  userId: string
+): Promise<OrganizationMemberListResponse> {
+  return request<OrganizationMemberListResponse>(
+    `/organizations/${organizationId}/members`,
+    { method: "POST", body: JSON.stringify({ user_id: userId }) },
+    token
+  );
+}
+
+export async function removeOrganizationMember(
+  token: string,
+  organizationId: string,
+  userId: string
+): Promise<OrganizationMemberListResponse> {
+  return request<OrganizationMemberListResponse>(
+    `/organizations/${organizationId}/members/${userId}`,
+    { method: "DELETE" },
+    token
+  );
+}
+
+export async function fetchOrganizationQuestionnaire(
+  token: string,
+  organizationId: string
+): Promise<OrganizationQuestionnaire> {
+  return request<OrganizationQuestionnaire>(
+    `/organizations/${organizationId}/questionnaire`,
+    { method: "GET" },
+    token
+  );
+}
+
+export async function saveOrganizationQuestionnaire(
+  token: string,
+  organizationId: string,
+  payload: OrganizationQuestionnaireUpsertRequest
+): Promise<OrganizationQuestionnaire> {
+  return request<OrganizationQuestionnaire>(
+    `/organizations/${organizationId}/questionnaire`,
+    { method: "PUT", body: JSON.stringify(payload) },
+    token
+  );
+}
+
+export async function fetchPIILabels(token: string, signal?: AbortSignal): Promise<{ items: PIILabel[] }> {
+  return request<{ items: PIILabel[] }>("/pii-labels", { method: "GET", signal }, token);
 }
 
 export async function fetchAdminPIILabels(token: string): Promise<{ items: PIILabel[] }> {
@@ -537,6 +883,8 @@ export async function fetchAdminMetrics(
     language?: string | null;
     dateFrom?: string | null;
     dateTo?: string | null;
+    organizationId?: string | null;
+    signal?: AbortSignal;
   } = {}
 ): Promise<AdminMetricsResponse> {
   const query = new URLSearchParams();
@@ -547,7 +895,164 @@ export async function fetchAdminMetrics(
   if (params.dateFrom) query.set("date_from", params.dateFrom);
   if (params.dateTo) query.set("date_to", params.dateTo);
   const suffix = query.toString();
-  return request<AdminMetricsResponse>(`/metrics/admin${suffix ? `?${suffix}` : ""}`, { method: "GET" }, token);
+  const headers = params.organizationId ? { "X-Organization-ID": params.organizationId } : undefined;
+  const controller = new AbortController();
+  const cancel = () => controller.abort(params.signal?.reason);
+  if (params.signal?.aborted) cancel();
+  else params.signal?.addEventListener("abort", cancel, { once: true });
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, 30_000);
+  let onAbort: () => void = () => {};
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(controller.signal.reason);
+    controller.signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    if (controller.signal.aborted) throw controller.signal.reason;
+    return await Promise.race([
+      request<AdminMetricsResponse>(
+        `/metrics/admin${suffix ? `?${suffix}` : ""}`,
+        { method: "GET", headers, signal: controller.signal },
+        token
+      ),
+      aborted,
+    ]);
+  } catch (error) {
+    if (timedOut) throw new APIError("Loading metrics timed out. Please retry or narrow your filters.", 504, null);
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    controller.signal.removeEventListener("abort", onAbort);
+    params.signal?.removeEventListener("abort", cancel);
+  }
+}
+
+export function fetchDeliveryMetrics(
+  token: string,
+  organizationId: string | null | undefined,
+  dateFrom: string,
+  dateTo: string,
+  signal: AbortSignal
+): Promise<DeliveryMetricsResponse> {
+  const query = new URLSearchParams();
+  if (dateFrom) query.set("date_from", dateFrom);
+  if (dateTo) query.set("date_to", dateTo);
+  return request<DeliveryMetricsResponse>(
+    `/metrics/admin/delivery?${query}`,
+    { method: "GET", headers: organizationId ? { "X-Organization-ID": organizationId } : undefined, signal },
+    token
+  );
+}
+
+export function fetchTaskProgress(
+  token: string, organizationId: string | null | undefined, signal: AbortSignal, batchId?: string,
+) {
+  const query = batchId ? `?${new URLSearchParams({ batch_id: batchId })}` : "";
+  return request<TaskProgressResponse>(`/metrics/task-progress${query}`, {
+    method: "GET",
+    headers: organizationId ? { "X-Organization-ID": organizationId } : undefined,
+    signal,
+  }, token);
+}
+
+export async function fetchPeopleActivity(
+  token: string,
+  params: { userIds?: string[] | null; dateFrom?: string | null; dateTo?: string | null } = {}
+): Promise<PeopleActivityResponse> {
+  const query = peopleActivityQuery(params);
+  const suffix = query.toString();
+  return request<PeopleActivityResponse>(
+    `/metrics/people-activity${suffix ? `?${suffix}` : ""}`,
+    { method: "GET" },
+    token,
+    true,
+    false
+  );
+}
+
+export function fetchPeopleActivityHourly(
+  token: string,
+  reportDate: string,
+  userIds: string[],
+  signal: AbortSignal
+): Promise<PeopleActivityHourlyResponse> {
+  const query = peopleActivityQuery({ userIds });
+  query.set("report_date", reportDate);
+  return request<PeopleActivityHourlyResponse>(
+    `/metrics/people-activity/hourly?${query}`,
+    { method: "GET", signal },
+    token,
+    true,
+    false
+  );
+}
+
+export async function exportPeopleActivity(
+  token: string,
+  params: { userIds?: string[] | null; dateFrom?: string | null; dateTo?: string | null } = {}
+): Promise<{ blob: Blob; filename: string }> {
+  const query = peopleActivityQuery(params);
+  const suffix = query.toString();
+  const response = await requestBlob(
+    `/metrics/people-activity/export${suffix ? `?${suffix}` : ""}`,
+    token,
+    true,
+    false
+  );
+  return {
+    blob: response.blob,
+    filename: response.filename ?? "people_activity.csv",
+  };
+}
+
+function peopleActivityQuery(params: {
+  userIds?: string[] | null;
+  dateFrom?: string | null;
+  dateTo?: string | null;
+}): URLSearchParams {
+  const query = new URLSearchParams();
+  for (const userId of params.userIds ?? []) {
+    query.append("user_id", userId);
+  }
+  if (params.dateFrom) query.set("date_from", params.dateFrom);
+  if (params.dateTo) query.set("date_to", params.dateTo);
+  return query;
+}
+
+export async function recordActivityHeartbeat(
+  token: string,
+  payload: ActivityHeartbeatRequest,
+  organizationId: string
+): Promise<ActivityHeartbeatResponse> {
+  const send = async () => {
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 10_000);
+    try {
+      return await request<ActivityHeartbeatResponse>(
+        "/metrics/activity",
+        {
+          method: "POST",
+          headers: { "X-Organization-ID": organizationId },
+          body: JSON.stringify(payload),
+          keepalive: true,
+          signal: controller.signal,
+        },
+        token
+      );
+    } finally {
+      window.clearTimeout(timeout);
+    }
+  };
+  try {
+    return await send();
+  } catch (error) {
+    if (error instanceof APIError && error.status < 500) throw error;
+    await new Promise((resolve) => window.setTimeout(resolve, 1000));
+    return send();
+  }
 }
 
 export async function fetchSecurityAuditEvents(
@@ -640,6 +1145,17 @@ export async function fetchHiringAssessment(token: string, assessmentId: string)
   return request<HiringAssessmentDetail>(`/hiring/assessments/${assessmentId}`, { method: "GET" }, token);
 }
 
+export async function deleteHiringAssessment(
+  token: string,
+  assessmentId: string
+): Promise<HiringAssessmentDeleteResponse> {
+  return request<HiringAssessmentDeleteResponse>(
+    `/hiring/assessments/${assessmentId}`,
+    { method: "DELETE" },
+    token
+  );
+}
+
 export async function updateHiringItemReference(
   token: string,
   assessmentId: string,
@@ -683,6 +1199,17 @@ export async function importHiringFolder(
   );
 }
 
+export async function fetchHiringAudioBuckets(
+  token: string,
+  payload: { root_path: string; recursive: boolean }
+): Promise<HiringAudioBucketListResponse> {
+  return request<HiringAudioBucketListResponse>(
+    "/hiring/audio-buckets",
+    { method: "POST", body: JSON.stringify(payload) },
+    token
+  );
+}
+
 export async function importHiringAssignmentFolder(
   token: string,
   assignmentId: string,
@@ -707,6 +1234,31 @@ export async function importHiringManifest(
     { method: "POST", body: formData },
     token
   );
+}
+
+export async function enqueueHiringDeepgramReferences(
+  token: string,
+  assessmentId: string,
+  payload: { overwrite_existing: boolean }
+): Promise<{ job_id: string; status: string }> {
+  return request(
+    `/hiring/assessments/${assessmentId}/reference-transcripts/deepgram/jobs`,
+    { method: "POST", body: JSON.stringify(payload) },
+    token
+  );
+}
+
+export function parseHiringDeepgramReferenceResult(result: unknown): HiringDeepgramReferenceResult | null {
+  if (!result || typeof result !== "object") return null;
+  const candidate = result as Partial<HiringDeepgramReferenceResult>;
+  if (typeof candidate.assessment_id !== "string") return null;
+  return {
+    assessment_id: candidate.assessment_id,
+    processed_items: Number(candidate.processed_items ?? 0),
+    transcribed_items: Number(candidate.transcribed_items ?? 0),
+    skipped_items: Number(candidate.skipped_items ?? 0),
+    errors: Array.isArray(candidate.errors) ? candidate.errors.map(String) : [],
+  };
 }
 
 export async function assignHiringCandidates(
@@ -765,6 +1317,18 @@ export async function fetchHiringAssignmentReview(
   );
 }
 
+export async function streamAdminHiringAudio(
+  token: string,
+  assignmentId: string,
+  itemId: string
+): Promise<{ blob: Blob; filename: string }> {
+  const response = await requestBlob(
+    `/hiring/assignments/${assignmentId}/items/${itemId}/stream`,
+    token
+  );
+  return { blob: response.blob, filename: response.filename ?? "hiring-audio.wav" };
+}
+
 export async function updateHiringAssignmentAccess(
   token: string,
   assignmentId: string,
@@ -773,6 +1337,28 @@ export async function updateHiringAssignmentAccess(
   return request<HiringAssignmentSummary>(
     `/hiring/assignments/${assignmentId}/access`,
     { method: "PATCH", body: JSON.stringify(payload) },
+    token
+  );
+}
+
+export async function clearHiringAssignmentAudio(
+  token: string,
+  assignmentId: string
+): Promise<HiringAssignmentSummary> {
+  return request<HiringAssignmentSummary>(
+    `/hiring/assignments/${assignmentId}/items`,
+    { method: "DELETE" },
+    token
+  );
+}
+
+export async function deleteHiringAssignment(
+  token: string,
+  assignmentId: string
+): Promise<{ deleted_assignment_id: string }> {
+  return request<{ deleted_assignment_id: string }>(
+    `/hiring/assignments/${assignmentId}`,
+    { method: "DELETE" },
     token
   );
 }
@@ -879,24 +1465,16 @@ export async function detectCandidatePII(
   );
 }
 
-export async function downloadCandidateHiringAudio(
+export async function streamCandidateHiringAudio(
   token: string,
   assignmentId: string,
   itemId: string
 ): Promise<{ blob: Blob; filename: string }> {
   const response = await requestBlob(
-    `/hiring/candidate/assignments/${assignmentId}/items/${itemId}/download`,
+    `/hiring/candidate/assignments/${assignmentId}/items/${itemId}/stream`,
     token
   );
   return { blob: response.blob, filename: response.filename ?? "hiring-audio.wav" };
-}
-
-export async function downloadCandidateHiringZip(
-  token: string,
-  assignmentId: string
-): Promise<{ blob: Blob; filename: string }> {
-  const response = await requestBlob(`/hiring/candidate/assignments/${assignmentId}/download-zip`, token);
-  return { blob: response.blob, filename: response.filename ?? "hiring-audio.zip" };
 }
 
 export async function createUser(
@@ -907,6 +1485,7 @@ export async function createUser(
     role: Role;
     password: string;
     is_active?: boolean;
+    organization_ids?: string[];
   }
 ): Promise<AdminUser> {
   return request<AdminUser>("/users", { method: "POST", body: JSON.stringify(payload) }, token);
@@ -920,6 +1499,7 @@ export async function updateUser(
     role?: Role;
     password?: string;
     is_active?: boolean;
+    organization_ids?: string[];
   }
 ): Promise<AdminUser> {
   return request<AdminUser>(`/users/${userId}`, { method: "PATCH", body: JSON.stringify(payload) }, token);
@@ -946,6 +1526,55 @@ export async function uploadExcel(
   return request<{ id: string; upload_job_id: string; filename: string; status: string }>(
     "/uploads",
     { method: "POST", body: formData },
+    token
+  );
+}
+
+export async function uploadSourceFromPath(
+  token: string,
+  path: string,
+  options?: {
+    call_id_limit?: number | null;
+    call_id_offset?: number | null;
+    call_id_column?: string | null;
+    start_after_call_id?: string | null;
+    skip_existing_call_ids?: boolean | null;
+    row_limit?: number | null;
+    row_offset?: number | null;
+  }
+): Promise<{ id: string; upload_job_id: string; filename: string; status: string }> {
+  const payload: {
+    path: string;
+    call_id_limit?: number;
+    call_id_offset?: number;
+    call_id_column?: string;
+    start_after_call_id?: string;
+    skip_existing_call_ids?: boolean;
+    row_limit?: number;
+    row_offset?: number;
+  } = { path };
+  if (options?.call_id_limit) {
+    payload.call_id_limit = options.call_id_limit;
+    payload.call_id_column = options.call_id_column?.trim() || "call_id";
+    if (options.call_id_offset && options.call_id_offset > 0) {
+      payload.call_id_offset = options.call_id_offset;
+    }
+    if (options.start_after_call_id?.trim()) {
+      payload.start_after_call_id = options.start_after_call_id.trim();
+    }
+    if (options.skip_existing_call_ids) {
+      payload.skip_existing_call_ids = true;
+    }
+  }
+  if (options?.row_limit) {
+    payload.row_limit = options.row_limit;
+    if (options.row_offset && options.row_offset > 0) {
+      payload.row_offset = options.row_offset;
+    }
+  }
+  return request<{ id: string; upload_job_id: string; filename: string; status: string }>(
+    "/uploads/from-path",
+    { method: "POST", body: JSON.stringify(payload) },
     token
   );
 }
@@ -1009,8 +1638,13 @@ export function jobDownloadUrl(jobId: string): string {
 }
 
 export async function downloadJobOutput(token: string, jobId: string): Promise<Blob> {
+  const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
+  const organizationId = activeOrganizationHeaderValue();
+  if (organizationId) {
+    headers["X-Organization-ID"] = organizationId;
+  }
   const response = await fetch(jobDownloadUrl(jobId), {
-    headers: { Authorization: `Bearer ${token}` },
+    headers,
   });
   if (!response.ok) {
     const text = await response.text();

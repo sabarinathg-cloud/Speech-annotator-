@@ -1,5 +1,5 @@
 from collections.abc import Generator
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
 
@@ -15,7 +15,9 @@ from app.core.security import get_password_hash
 from app.main import app
 from app.models.base import Base
 from app.models.enums import RoleEnum
+from app.models.organization import OrganizationMembership
 from app.models.user import User
+from app.services.organization_service import OrganizationService
 
 
 @pytest.fixture(scope="session")
@@ -73,7 +75,7 @@ def seed_users(db_session: Session) -> dict[str, User]:
         password_hash=get_password_hash("Admin@123"),
         role=RoleEnum.ADMIN,
         is_active=True,
-        confidentiality_acknowledged_at=datetime.now(UTC),
+        confidentiality_acknowledged_at=datetime.now(timezone.utc),
         confidentiality_acknowledged_version="2026-05-sensitive-data-v1",
     )
     annotator = User(
@@ -82,7 +84,7 @@ def seed_users(db_session: Session) -> dict[str, User]:
         password_hash=get_password_hash("Annotator@123"),
         role=RoleEnum.ANNOTATOR,
         is_active=True,
-        confidentiality_acknowledged_at=datetime.now(UTC),
+        confidentiality_acknowledged_at=datetime.now(timezone.utc),
         confidentiality_acknowledged_version="2026-05-sensitive-data-v1",
     )
     reviewer = User(
@@ -91,7 +93,7 @@ def seed_users(db_session: Session) -> dict[str, User]:
         password_hash=get_password_hash("Reviewer@123"),
         role=RoleEnum.REVIEWER,
         is_active=True,
-        confidentiality_acknowledged_at=datetime.now(UTC),
+        confidentiality_acknowledged_at=datetime.now(timezone.utc),
         confidentiality_acknowledged_version="2026-05-sensitive-data-v1",
     )
     candidate = User(
@@ -100,10 +102,18 @@ def seed_users(db_session: Session) -> dict[str, User]:
         password_hash=get_password_hash("Candidate@123"),
         role=RoleEnum.CANDIDATE,
         is_active=True,
-        confidentiality_acknowledged_at=datetime.now(UTC),
+        confidentiality_acknowledged_at=datetime.now(timezone.utc),
         confidentiality_acknowledged_version="2026-05-sensitive-data-v1",
     )
     db_session.add_all([admin, annotator, reviewer, candidate])
+    db_session.flush()
+    organization = OrganizationService(db_session).ensure_default_organization()
+    db_session.add_all(
+        [
+            OrganizationMembership(user_id=user.id, organization_id=organization.id, is_active=True)
+            for user in [annotator, reviewer, candidate]
+        ]
+    )
     db_session.commit()
     return {"admin": admin, "annotator": annotator, "reviewer": reviewer, "candidate": candidate}
 
