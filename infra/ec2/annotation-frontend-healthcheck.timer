@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodically check annotation HTTP availability
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=60s
+AccuracySec=5s
+Unit=annotation-frontend-healthcheck.service
+
+[Install]
+WantedBy=timers.target

@@ -2,6 +2,8 @@
 
 Production-ready speech annotation platform for importing ASR outputs, reviewing audio, correcting transcripts, managing task status, and exporting curated datasets.
 
+See the [EC2 deployment guide](infra/ec2/README.md) for production releases, service files, health checks and rollback.
+
 ## What It Includes
 
 - FastAPI backend with PostgreSQL, SQLAlchemy, Alembic migrations, JWT auth, RBAC, audit history, and background jobs.

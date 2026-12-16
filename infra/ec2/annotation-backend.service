@@ -1,0 +1,25 @@
+[Unit]
+Description=OutcomesAI annotation production backend
+Wants=network-online.target
+After=network-online.target postgresql@14-main.service
+RequiresMountsFor=/mnt/amc-data
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/annotation-backend/current/apps/backend
+ExecStart=/usr/bin/python3 /opt/annotation-backend/current/launch.py
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=75
+KillSignal=SIGTERM
+UMask=0027
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=annotation-backend
+
+[Install]
+WantedBy=multi-user.target

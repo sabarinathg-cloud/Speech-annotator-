@@ -1,0 +1,16 @@
+[Unit]
+Description=Check annotation frontend and backend HTTP availability
+After=annotation-frontend.service
+
+[Service]
+Type=oneshot
+User=ubuntu
+Group=ubuntu
+ExecStart=/usr/bin/python3 /opt/annotation-frontend/healthcheck.py
+TimeoutStartSec=25
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+StandardOutput=journal
+StandardError=journal
