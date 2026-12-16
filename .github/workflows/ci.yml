@@ -69,13 +69,16 @@ jobs:
           docker compose up -d --build nginx
           # Backend startup runs migrations and seeds the test account before serving.
           for path in /openapi.json /login; do
-            curl -fsS --retry 30 --retry-delay 2 --retry-connrefused --max-time 5 "$E2E_BASE_URL$path" -o /dev/null
+            curl -fsS --retry 30 --retry-delay 2 --retry-all-errors --max-time 5 "$E2E_BASE_URL$path" -o /dev/null
           done
       - name: Run E2E smoke
         env:
           E2E_ADMIN_EMAIL: admin@outcomes.ai
           E2E_ADMIN_PASSWORD: Admin@123
         run: npm run test:e2e
+      - name: Diagnose test stack failure
+        if: failure()
+        run: docker compose logs --tail 60 backend frontend nginx
       - name: Shutdown stack
         if: always()
         run: docker compose down -v
