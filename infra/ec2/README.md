@@ -2,6 +2,10 @@
 
 The source repository is [sabarinathg-cloud/Speech-annotator-](https://github.com/sabarinathg-cloud/Speech-annotator-). Pushes to `main` run CI. Production promotion is a separate operation on the Linux host. A Git tag identifies the application source for a release. It does not contain a database, generated build or runtime credentials.
 
+## Database release on 21 December 2026
+
+Alembic revision `20261221_0027` widens `annotation_tasks.external_id` to text and keeps the unique key on upload job and task ID. The application release `706b603` already sends full IDs and can use this schema without a restart. Run `python -m alembic upgrade 20261221_0027` from `apps/backend` with the target environment loaded. Use a short PostgreSQL lock timeout and retry if the table is busy. Leave the wider type in place during application rollback. Downgrade refuses to shorten existing IDs.
+
 ## Release inventory verified on 16 December 2026
 
 Both services were running `production/20261216-706b603`. The previous pair was `production/20261206-9bfe6c0`. The hourly report and time tracking changes required no schema change.

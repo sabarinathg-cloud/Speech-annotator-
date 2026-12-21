@@ -51,7 +51,8 @@ class AnnotationTask(Base, TimestampMixin):
         default="00000000-0000-0000-0000-000000000001",
         nullable=False,
     )
-    external_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    # Manifests without a separate ID column use the full audio path.
+    external_id: Mapped[str] = mapped_column(Text, nullable=False)
     upload_job_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("upload_jobs.id", ondelete="CASCADE"), nullable=False, index=True
     )

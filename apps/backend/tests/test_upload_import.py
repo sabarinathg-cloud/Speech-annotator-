@@ -71,6 +71,47 @@ def test_upload_validate_and_import(client, auth_headers, sample_excel_bytes):
     assert detail_response.json()["final_transcript"] == ""
 
 
+def test_import_preserves_long_audio_paths_used_as_ids(client, auth_headers, tmp_path, db_session):
+    import io
+
+    import pandas as pd
+    from sqlalchemy import select
+
+    from app.models.task import AnnotationTask
+
+    # SQLite ignores VARCHAR lengths, so also check the declared column type.
+    assert AnnotationTask.external_id.type.length is None
+    folder = tmp_path / ("a" * 120) / ("b" * 120)
+    folder.mkdir(parents=True)
+    paths = []
+    for name in ("chunk001.mp3", "chunk002.mp3"):
+        audio = folder / name
+        audio.write_bytes(b"ID3")
+        paths.append(str(audio))
+    assert paths[0][:255] == paths[1][:255]
+
+    source = io.BytesIO()
+    pd.DataFrame({"audio": paths, "transcript": ["first", "second"]}).to_excel(source, index=False)
+    upload = client.post(
+        "/api/v1/uploads", headers=auth_headers["admin"],
+        files={"file": ("long_paths.xlsx", source.getvalue())},
+    )
+    assert upload.status_code == 200
+    job_id = upload.json()["upload_job_id"]
+    mapping = {
+        "id_column": "audio",
+        "file_location_column": "audio",
+        "transcript_columns": [{"source_key": "whisper", "column_name": "transcript"}],
+    }
+    url = f"/api/v1/uploads/{job_id}"
+    validation = client.post(f"{url}/validate", headers=auth_headers["admin"], json=mapping)
+    assert validation.json()["import_allowed"] is True
+    result = client.post(f"{url}/import", headers=auth_headers["admin"], json=mapping)
+    assert result.json()["imported_tasks"] == 2
+    tasks = db_session.scalars(select(AnnotationTask).where(AnnotationTask.upload_job_id == job_id))
+    assert sorted((task.external_id, task.file_location) for task in tasks) == [(p, p) for p in paths]
+
+
 def test_import_uses_selected_final_transcript_column(client, auth_headers, tmp_path):
     import io
 
